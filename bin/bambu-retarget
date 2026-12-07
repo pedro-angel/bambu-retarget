@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Launcher for the bambu-retarget tools. Paths in job.toml are relative to the
+# current directory (the project that holds models/<name>/), not to the plugin.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+T="$root/tools"
+UV="${UV:-uv}"
+
+usage() {
+  cat <<USAGE
+usage: bambu-retarget <command> [args]
+
+  init <name>            copy job.toml, fit.toml, joints.toml templates to models/<name>/
+  inspect <args...>      inspect_3mf.py (geometry report, renders); --help for arguments
+  assemble <args...>     fit_assembly.py (rebuild an incoherent assembly); --help for arguments
+  fit <job.toml>         fit plan + mesh application  -> build/<name>/fit_plan.json, vertex_overrides/
+  retarget <job.toml>    single-plate by-object 3MF   -> build/<name>/retargeted.3mf
+  slice <job.toml>       retarget, then slice         -> build/<name>/slice/
+  verify-gcode <job.toml>  checks on the sliced output (exit 1 = NO-GO)
+  verify-fit <job.toml>    fit checks on the output meshes (exit 1 = NO-GO)
+  gate <job.toml>        GO / NO-GO, report, deliverable on GO (exit 1 = NO-GO)
+  all <job.toml>         fit -> slice -> verify-gcode -> verify-fit -> gate
+  root                   print the plugin directory
+USAGE
+}
+
+need_job() { [ $# -ge 1 ] && [ -f "$1" ] || { echo "bambu-retarget: job file not found: ${1:-<missing>}" >&2; exit 2; }; }
+run() { "$UV" run "$T/$1.py" "${@:2}"; }
+
+cmd="${1:-help}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  help|-h|--help) usage ;;
+  root) echo "$root" ;;
+  init)
+    [ $# -eq 1 ] || { echo "usage: bambu-retarget init <name>" >&2; exit 2; }
+    d="models/$1"
+    [ -e "$d" ] && { echo "bambu-retarget: $d already exists" >&2; exit 2; }
+    mkdir -p "$d" && cp "$root"/templates/*.toml "$d"/
+    echo "created $d from templates; edit name, source, [output], [filaments], [expect] in job.toml" ;;
+  inspect)  run inspect_3mf "$@" ;;
+  assemble) run fit_assembly "$@" ;;
+  fit)          need_job "$@"; run fit_plan "$@"; run fit_apply "$@" ;;
+  retarget)     need_job "$@"; run retarget_3mf "$@" ;;
+  slice)        need_job "$@"; run retarget_3mf "$1"; run slice_3mf "$@" ;;
+  verify-gcode) need_job "$@"; run verify_gcode "$@" ;;
+  verify-fit)   need_job "$@"; run verify_fit "$@" ;;
+  gate)         need_job "$@"; run gate "$@" ;;
+  all)
+    need_job "$@"
+    run fit_plan "$1"; run fit_apply "$1"
+    run retarget_3mf "$1"; run slice_3mf "$1"
+    # A verifier may report NO-GO and the chain still reaches the gate, which
+    # writes the report and refuses reports older than the slice.
+    run verify_gcode "$1" || true
+    run verify_fit "$1" || true
+    run gate "$1" ;;
+  *) echo "bambu-retarget: unknown command '$cmd'" >&2; usage >&2; exit 2 ;;
+esac

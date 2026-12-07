@@ -1,0 +1,927 @@
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["numpy==2.5.5", "scipy==1.18.1", "trimesh==5.2.2", "embreex==4.4.0.post1"]
+# ///
+"""Pure mesh operations for fit adjustment of multi-part prints.
+
+Every function takes and returns plain arrays (vertices N x 3 float, faces
+M x 3 int) and has no file or model knowledge. Units are whatever the caller
+uses; callers convert final millimetres to mesh units before calling.
+
+* ``retract``        - move each vertex inwards so that every adjacent face
+                       plane retreats by the vertex's delta (least squares over
+                       the adjacent face planes, ``|d| <= 2 delta``), then undo
+                       displacement at flipped faces by iterative halving.
+* ``local_thickness`` - per-vertex wall thickness along the inward normal (ray).
+* ``sphere_zone_mask`` - 1 inside a solid ball (radius + tol), smooth falloff
+                       to 0 over ``falloff`` beyond it.
+* ``socket_target_radius`` / ``reprofile_socket`` - radial re-profiling of a
+                       spherical socket with an untouched mouth band.
+* ``solve_deltas``   - bounded least squares for per-part retraction.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+# --------------------------------------------------------------------------
+# basics
+# --------------------------------------------------------------------------
+
+
+def merge_vertices(vertices: np.ndarray, faces: np.ndarray):
+    """Merge exactly coincident vertices. Returns (v_merged, f_merged, inverse)
+    with ``v_merged[inverse] == vertices``."""
+    vu, inv = np.unique(np.asarray(vertices, float), axis=0, return_inverse=True)
+    inv = inv.reshape(-1)
+    return vu, inv[np.asarray(faces)], inv
+
+
+def face_normals(vertices: np.ndarray, faces: np.ndarray):
+    """(unit normals, areas) per face; degenerate faces get a zero normal."""
+    tri = vertices[faces]
+    cr = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    ln = np.linalg.norm(cr, axis=1)
+    n = cr / np.where(ln == 0, 1, ln)[:, None]
+    return n, ln / 2
+
+
+def vertex_normals(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    n, a = face_normals(vertices, faces)
+    vn = np.zeros_like(vertices, dtype=float)
+    for k in range(3):
+        np.add.at(vn, faces[:, k], n * a[:, None])
+    ln = np.linalg.norm(vn, axis=1)
+    return vn / np.where(ln == 0, 1, ln)[:, None]
+
+
+def vertex_areas(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    _, a = face_normals(vertices, faces)
+    va = np.zeros(len(vertices))
+    for k in range(3):
+        np.add.at(va, faces[:, k], a / 3)
+    return va
+
+
+def smoothstep(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3 - 2 * x)
+
+
+def flipped_faces(v0: np.ndarray, v1: np.ndarray, faces: np.ndarray, min_cos: float = 0.0) -> np.ndarray:
+    """Boolean per face: the displaced triangle's normal is reversed (or the
+    triangle collapsed) relative to the original; with ``min_cos`` > 0 also a
+    triangle whose normal turned so far that its cosine to the original is
+    below ``min_cos``."""
+    n0, a0 = face_normals(v0, faces)
+    tri = v1[faces]
+    cr = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    ln = np.linalg.norm(cr, axis=1)
+    c = (cr * n0).sum(1)
+    return ((c <= 0) | (c < min_cos * ln)) & (a0 > 0)
+
+
+def fix_flips(v0: np.ndarray, v1: np.ndarray, faces: np.ndarray, max_iter: int = 40, smooth_iter: int = 30,
+              locked=None, min_cos: float = 0.0):
+    """Remove flipped faces from a displacement field.
+
+    First up to ``smooth_iter`` rounds of local averaging: each vertex of a
+    flipped face takes the mean displacement of the vertices of its flipped
+    faces (a face whose vertices share one displacement cannot flip, and the
+    average keeps the retreat of the surrounding planes). Remaining flips: the
+    displacement of their vertices is halved per round; after ``max_iter``
+    halvings the rest are reset to ``v0``. ``smooth_iter = 0`` gives pure
+    halving. Vertices in ``locked`` keep their displacement during the
+    averaging (they are still halved). Returns (vertices, rounds, faces_touched)."""
+    d = np.array(v1 - v0, float)
+    free = np.ones(len(d), bool) if locked is None else ~np.asarray(locked, bool)
+    touched = np.zeros(len(faces), bool)
+    rounds = 0
+    for _ in range(smooth_iter):
+        bad = flipped_faces(v0, v0 + d, faces, min_cos)
+        if not bad.any():
+            return v0 + d, rounds, int(touched.sum())
+        touched |= bad
+        rounds += 1
+        fb = faces[bad]
+        acc = np.zeros_like(d)
+        cnt = np.zeros(len(d))
+        mean_f = d[fb].mean(1)
+        for k in range(3):
+            np.add.at(acc, fb[:, k], mean_f)
+            np.add.at(cnt, fb[:, k], 1)
+        idx = (cnt > 0) & free
+        d[idx] = acc[idx] / cnt[idx, None]
+    for it in range(max_iter + 1):
+        bad = flipped_faces(v0, v0 + d, faces, min_cos)
+        if not bad.any():
+            return v0 + d, rounds, int(touched.sum())
+        touched |= bad
+        rounds += 1
+        idx = np.unique(faces[bad])
+        d[idx] *= 0.0 if it == max_iter else 0.5
+    return v0 + d, rounds, int(touched.sum())
+
+
+# --------------------------------------------------------------------------
+# retraction
+# --------------------------------------------------------------------------
+
+
+def retract(vertices, faces, delta_field, max_factor: float = 2.0, return_info: bool = False, cap_abs=None,
+            face_weight=None, locked=None, min_cos: float = 0.0):
+    """Retract a closed, outward-oriented surface by a per-vertex distance.
+
+    For each vertex the displacement ``d`` minimises
+    ``sum_f a_f (n_f . d + delta_v)^2`` over its adjacent faces (minimum-norm
+    solution for rank-deficient cases), so flat regions move ``-delta n``, edges
+    and corners move so that every adjacent face plane retreats by ``delta``.
+    ``|d|`` is capped at ``max_factor * delta`` (and ``cap_abs``); flipped
+    faces are fixed by ``fix_flips``. ``face_weight`` (per face, default 1)
+    scales each face's equation: ``n_f . d = -delta_v * face_weight_f``, so a
+    face with weight 0 keeps its plane (its vertices may only slide in it).
+    """
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    dl = np.broadcast_to(np.asarray(delta_field, float), (len(v),)).copy()
+    n, a = face_normals(v, f)
+    M = np.zeros((len(v), 3, 3))
+    b = np.zeros((len(v), 3))
+    nn = np.einsum("fi,fj->fij", n, n) * a[:, None, None]
+    for k in range(3):
+        np.add.at(M, f[:, k], nn)
+        np.add.at(b, f[:, k], n * (a if face_weight is None else a * np.asarray(face_weight, float))[:, None])
+    w, U = np.linalg.eigh(M)  # ascending
+    wmax = np.maximum(w[:, -1:], 1e-300)
+    inv = np.where(w > 1e-3 * wmax, 1.0 / np.where(w == 0, 1, w), 0.0)
+    # pinv(M) b = U diag(inv) U^T b
+    proj = np.einsum("nji,nj->ni", U, b) * inv
+    d = -dl[:, None] * np.einsum("nij,nj->ni", U, proj)
+    ln = np.linalg.norm(d, axis=1)
+    cap = max_factor * np.abs(dl)
+    if cap_abs is not None:
+        cap = np.minimum(cap, cap_abs)
+    over = ln > cap
+    d[over] *= (cap[over] / ln[over])[:, None]
+    out, rounds, touched = fix_flips(v, v + d, f, locked=locked, min_cos=min_cos)
+    if not return_info:
+        return out
+    disp = np.linalg.norm(out - v, axis=1)
+    return out, {"max_disp": float(disp.max(initial=0.0)), "flip_rounds": rounds,
+                 "faces_fixed": touched, "capped": int(over.sum()),
+                 "flipped": int(flipped_faces(v, out, f).sum())}
+
+
+# --------------------------------------------------------------------------
+# thickness
+# --------------------------------------------------------------------------
+
+
+_RAY_CACHE: dict = {}
+
+
+def _ray_mesh(v, f):
+    """The ray intersector for (v, f), embree only. At most two embree scenes
+    are alive: embreex scenes are freed only by the cyclic garbage collector,
+    and a few hundred unfreed scenes crash the process (segmentation fault
+    in scene creation, reproduced with trimesh 5.2.2 / embreex 4.4.0.post1);
+    the oldest scene is dropped and collected before a new one is built.
+    Non-finite vertices or out-of-range faces raise ValueError instead of
+    reaching embree."""
+    import gc
+    import hashlib
+
+    import trimesh
+    import trimesh.ray
+
+    if not trimesh.ray.has_embree:
+        raise RuntimeError("meshops: trimesh ray backend is not embree (install embreex); "
+                           "ray results would differ and be slow")
+    v = np.ascontiguousarray(v, dtype=float)
+    f = np.ascontiguousarray(f, dtype=np.int64)
+    key = (hashlib.blake2b(v.tobytes(), digest_size=16).digest(), hashlib.blake2b(f.tobytes(), digest_size=16).digest())
+    m = _RAY_CACHE.get(key)
+    if m is not None:
+        return m
+    if not np.isfinite(v).all():
+        raise ValueError(f"meshops: mesh has {int((~np.isfinite(v)).any(1).sum())} non-finite vertices")
+    if len(f) and (f.min() < 0 or f.max() >= len(v)):
+        raise ValueError("meshops: face index out of range")
+    if len(_RAY_CACHE) >= 2:  # keep the last two (a mesh and its reference alternate)
+        _RAY_CACHE.pop(next(iter(_RAY_CACHE)))
+        gc.collect()
+    m = trimesh.Trimesh(v, f, process=False)
+    _RAY_CACHE[key] = m
+    return m
+
+
+def _clean_rays(origins, dirs):
+    """Mask of rays embree can take: finite origin and direction, nonzero
+    direction."""
+    o = np.asarray(origins, float)
+    d = np.asarray(dirs, float)
+    return np.isfinite(o).all(1) & np.isfinite(d).all(1) & (np.abs(d).sum(1) > 0)
+
+
+def _ray_first(v, f, origins, dirs):
+    """First hit of each ray on the mesh (v, f): (distance, triangle index),
+    ``inf`` / -1 when nothing is hit. Requires the embree backend."""
+    m = _ray_mesh(v, f)
+    origins = np.asarray(origins, float)
+    dirs = np.asarray(dirs, float)
+    t = np.full(len(origins), np.inf)
+    tri = np.full(len(origins), -1)
+    idx = np.where(_clean_rays(origins, dirs))[0]
+    if len(idx) == 0:
+        return t, tri
+    loc, ri, ti = m.ray.intersects_location(origins[idx], dirs[idx], multiple_hits=False)
+    ri = idx[ri]
+    t[ri] = np.linalg.norm(loc - origins[ri], axis=1)
+    tri[ri] = ti
+    return t, tri
+
+
+def overlap_rays(v, f, origins, dirs, tol: float = 1e-7, grazing: float = 0.1):
+    """Self-overlap test along rays that start just inside a closed surface.
+
+    On a closed surface that does not cross itself, the hits along a ray from
+    an interior point alternate exit, entry, exit, ... (sign of ``n . dir``:
+    +, -, +, ...). Two consecutive hits with the same sign (after merging hits
+    closer than ``tol``, i.e. on a shared edge) mean the ray passes a region
+    covered twice. Rays meeting any face with ``|cos| < grazing`` are not
+    classified (counted clean). Returns (violating mask, first offending
+    triangle per ray or -1)."""
+    m = _ray_mesh(v, f)
+    origins = np.asarray(origins, float)
+    dirs = np.asarray(dirs, float)
+    nf, _ = face_normals(np.asarray(v, float), np.asarray(f))
+    bad = np.zeros(len(origins), bool)
+    culprit = np.full(len(origins), -1)
+    idx = np.where(_clean_rays(origins, dirs))[0]  # unusable rays are not classified
+    if len(idx) == 0:
+        return bad, culprit
+    loc, ri, ti = m.ray.intersects_location(origins[idx], dirs[idx], multiple_hits=True)
+    ri = idx[ri]
+    if len(ri) == 0:
+        return bad, culprit
+    dist = np.einsum("ij,ij->i", loc - origins[ri], dirs[ri])
+    cosang = np.einsum("ij,ij->i", nf[ti], dirs[ri])
+    sgn = np.sign(cosang)
+    # a ray that meets any face at a grazing angle cannot be classified reliably
+    graze = np.zeros(len(origins), bool)
+    graze[ri[np.abs(cosang) < grazing]] = True
+    order = np.lexsort((dist, ri))
+    ri, ti, dist, sgn = ri[order], ti[order], dist[order], sgn[order]
+    keep = np.ones(len(ri), bool)
+    same = (ri[1:] == ri[:-1]) & (np.abs(dist[1:] - dist[:-1]) < tol)
+    keep[1:] &= ~same
+    ri, ti, sgn = ri[keep], ti[keep], sgn[keep]
+    start = np.r_[True, ri[1:] != ri[:-1]]
+    first_bad = start & (sgn < 0)                                   # first hit is an entry
+    pair_bad = np.r_[False, (~start[1:]) & (sgn[1:] == sgn[:-1]) & (sgn[1:] != 0)]  # no alternation
+    viol = (first_bad | pair_bad) & ~graze[ri]
+    bad[ri[viol]] = True
+    culprit[ri[viol][::-1]] = ti[viol][::-1]
+    return bad, culprit
+
+
+def unique_edges(faces) -> np.ndarray:
+    f = np.asarray(faces)
+    e = np.sort(np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    return np.unique(e, axis=0)
+
+
+def edge_crossings(vertices, faces, edges=None) -> set:
+    """Exact-in-floating-point self-intersection test: every mesh edge is cast
+    as a segment against all triangles (embree, all hits); a hit strictly
+    inside the segment on a triangle that shares no vertex with the edge is a
+    crossing. Returns the set of (edge index, triangle index) pairs; an empty
+    set means no triangle pierces another (coplanar overlaps excepted)."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    m = _ray_mesh(v, f)
+    e = unique_edges(f) if edges is None else edges
+    o = v[e[:, 0]]
+    dv = v[e[:, 1]] - o
+    ln = np.linalg.norm(dv, axis=1)
+    ok = (ln > 0) & np.isfinite(ln)
+    u = np.zeros_like(dv)
+    u[ok] = dv[ok] / ln[ok, None]
+    idx = np.where(ok)[0]
+    if len(idx) == 0:
+        return set()
+    loc, ri, ti = m.ray.intersects_location(o[idx], u[idx], multiple_hits=True)
+    if len(ri) == 0:
+        return set()
+    ei = idx[ri]
+    dist = np.einsum("ij,ij->i", loc - o[ei], u[ei])
+    tol = 1e-9 * (float(np.ptp(v, 0).max()) or 1.0)
+    inside = (dist > tol) & (dist < ln[ei] - tol)
+    shares = (f[ti] == e[ei, 0:1]).any(1) | (f[ti] == e[ei, 1:2]).any(1)
+    keep = inside & ~shares
+    return set(zip(ei[keep].tolist(), ti[keep].tolist()))
+
+
+def new_crossings(v0, v1, faces, edges=None, base=None) -> set:
+    """Edge-triangle crossings of the displaced mesh v1 that involve at least
+    one moved vertex and were not crossings of v0. A pair whose five vertices
+    did not move has the same geometry as in v0, so it is not new (embree's
+    all-hits enumeration can report such near-degenerate pairs on one BVH and
+    not the other)."""
+    f = np.asarray(faces)
+    e = unique_edges(f) if edges is None else edges
+    b = edge_crossings(v0, f, e) if base is None else base
+    moved = np.any(np.asarray(v1) != np.asarray(v0), axis=1)
+    out = set()
+    for ei, ti in edge_crossings(v1, f, e) - b:
+        if moved[e[ei]].any() or moved[f[ti]].any():
+            out.add((ei, ti))
+    return out
+
+
+def edge_face_pairs(faces) -> np.ndarray:
+    """(E, 2) face indices of the two faces on every manifold edge."""
+    f = np.asarray(faces)
+    e = np.sort(np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    fid = np.tile(np.arange(len(f)), 3)
+    _, inv, cnt = np.unique(e, axis=0, return_inverse=True, return_counts=True)
+    order = np.argsort(inv, kind="stable")
+    inv_s, fid_s = inv[order], fid[order]
+    first = np.r_[0, np.cumsum(cnt)[:-1]]
+    two = cnt == 2
+    return np.c_[fid_s[first[two]], fid_s[first[two] + 1]]
+
+
+def _pair_edges(faces, fp) -> np.ndarray:
+    """(E, 2) shared vertices of each face pair, in the order they appear in
+    the first face (so the edge direction is the first face's winding)."""
+    f = np.asarray(faces)
+    fa, fb = f[fp[:, 0]], f[fp[:, 1]]
+    sh = (fa[:, :, None] == fb[:, None, :]).any(2)  # (E, 3): which corners of fa are shared
+    # the two shared corners are (0,1), (1,2) or (2,0) in fa's cyclic order
+    i = np.where(sh[:, 0] & sh[:, 1], 0, np.where(sh[:, 1] & sh[:, 2], 1, 2))
+    r = np.arange(len(f[fp[:, 0]]))
+    return np.c_[fa[r, i], fa[r, (i + 1) % 3]]
+
+
+def new_creases(v0, v1, faces, limit: float = -0.5, pairs=None) -> np.ndarray:
+    """Vertex mask of the faces on edges folded over by a displacement: the
+    signed angle between the two faces' normals about their shared edge
+    passed through 180 deg (taking the smaller rotation from before to
+    after), i.e. one face turned over onto the other. A crease that only got
+    sharper does not pass 180 deg and is not a fold. ``limit`` is unused
+    (kept for the call signature). ``edge_crossings`` ignores
+    triangles that share a vertex, so it cannot see this."""
+    f = np.asarray(faces)
+    fp = edge_face_pairs(f) if pairs is None else pairs
+    pe = _pair_edges(f, fp)
+    out = []
+    for vv in (np.asarray(v0, float), np.asarray(v1, float)):
+        n, _ = face_normals(vv, f)
+        c = np.einsum("ij,ij->i", n[fp[:, 0]], n[fp[:, 1]])
+        sn = np.einsum("ij,ij->i", np.cross(n[fp[:, 0]], n[fp[:, 1]]), vv[pe[:, 1]] - vv[pe[:, 0]])
+        out.append(np.arctan2(sn, c))
+    th0, th1 = out
+    d = (th1 - th0 + np.pi) % (2 * np.pi) - np.pi  # the smaller rotation from before to after
+    bad = np.abs(th0 + d) > np.pi                  # it passes the 180 deg (faces on top of each other)
+    mark = np.zeros(len(v0), bool)
+    mark[f[fp[bad]].ravel()] = True
+    return mark
+
+
+def input_defect_zone(vertices, faces, ring: int = 2, crease_cos: float = -0.5) -> np.ndarray:
+    """Vertex mask of a mesh's own defects and their ``ring`` rings: vertices
+    of self-crossing edges / triangles (``edge_crossings``) and of edges whose
+    two faces are nearly folded shut (normal cosine below ``crease_cos``).
+    Rays started there have ill-conditioned hit lists."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    e = unique_edges(f)
+    m = _crossing_vertices(edge_crossings(v, f, e), e, f, len(v))
+    fp = edge_face_pairs(f)
+    n, _ = face_normals(v, f)
+    c = np.einsum("ij,ij->i", n[fp[:, 0]], n[fp[:, 1]])
+    m[f[fp[c < crease_cos]].ravel()] = True
+    return _k_ring(m, f, len(v), ring) if ring else m
+
+
+def _crossing_vertices(pairs, edges, faces, n):
+    mark = np.zeros(n, bool)
+    if pairs:
+        pe, pt = np.array(sorted(pairs)).T
+        mark[edges[pe].ravel()] = True
+        mark[np.asarray(faces)[pt].ravel()] = True
+    return mark
+
+
+def local_thickness(vertices, faces, eps: float = 1e-4, directions=None, return_tri: bool = False):
+    """Per-vertex thickness: distance from the vertex along the inward vertex
+    normal (or along ``-directions`` when given, unit outward vectors) to the
+    first surface hit (``inf`` when nothing is hit, e.g. open meshes)."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    vn = vertex_normals(v, f) if directions is None else np.asarray(directions, float)
+    scale = float(np.ptp(v, 0).max()) or 1.0
+    t, tri = _ray_first(v, f, v - vn * eps * scale, -vn)
+    t = t + np.where(np.isfinite(t), eps * scale, 0.0)
+    return (t, tri) if return_tri else t
+
+
+def face_min_thickness(vertices, faces, eps: float = 1e-4, reference=None) -> np.ndarray:
+    """Per-vertex thickness as the minimum over the vertex's adjacent faces of
+    the distance along that face's inward normal. At an edge or corner the
+    averaged vertex normal points diagonally and over-reads the wall; the
+    face rays do not. With ``reference`` (the same mesh before a displacement)
+    the ray directions are the reference's normals, cast from the displaced
+    positions on the displaced mesh, so a before / after comparison measures
+    the wall along the same lines (tilted transition faces would otherwise
+    send their rays sideways)."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    vr = v if reference is None else np.asarray(reference, float)
+    n, a = face_normals(vr, f)
+    scale = float(np.ptp(v, 0).max()) or 1.0
+    vid = f.ravel()
+    d = np.repeat(n, 3, axis=0)
+    ok = np.repeat(a > 0, 3)
+    t = np.full(len(vid), np.inf)
+    vn = vertex_normals(vr, f)
+    # start inside along the vertex normal too, so a ray from an edge vertex
+    # does not run in the plane of the neighbouring face
+    o = v[vid[ok]] - (d[ok] + vn[vid[ok]]) * eps * scale
+    tt, _ = _ray_first(v, f, o, -d[ok])
+    t[ok] = tt + np.where(np.isfinite(tt), eps * scale, 0.0)
+    out = np.full(len(v), np.inf)
+    np.minimum.at(out, vid, t)
+    return out
+
+
+def outward_clearance(vertices, faces, eps: float = 1e-4) -> np.ndarray:
+    """Per-vertex distance along the outward vertex normal to the first surface
+    of the same mesh (``inf`` when nothing is hit)."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    vn = vertex_normals(v, f)
+    scale = float(np.ptp(v, 0).max()) or 1.0
+    return _ray_first(v, f, v + vn * eps * scale, vn)[0]
+
+
+def _ring_mean(values, faces, n):
+    """Mean of ``values`` over each vertex's edge neighbours (and itself)."""
+    e = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    acc = np.array(values, float).copy()
+    cnt = np.ones(n)
+    np.add.at(acc, e[:, 0], values[e[:, 1]])
+    np.add.at(cnt, e[:, 0], 1)
+    np.add.at(acc, e[:, 1], values[e[:, 0]])
+    np.add.at(cnt, e[:, 1], 1)
+    return acc / cnt
+
+
+def bore_axis(vertices, faces):
+    """Axis of a ring- or tube-like part: (point, unit axis).
+
+    Candidates are the three principal axes of the vertex cloud. For each, the
+    point is the least-squares intersection of the surface normal lines
+    projected on the plane normal to the axis (on a ring, bore and outer wall
+    normals all pass through the centre); the chosen axis maximises the
+    area-weighted radiality ``sum a |n . r_hat|`` (r_hat = direction from the
+    axis line to the face centre, normal to the axis)."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    n, a = face_normals(v, f)
+    c = v[f].mean(1)
+    cen = (c * a[:, None]).sum(0) / a.sum()
+    _, vec = np.linalg.eigh(np.cov((v - cen).T))
+    best = None
+    for ax in vec.T:
+        P = np.eye(3) - np.outer(ax, ax)
+        npp = n @ P
+        ln = np.linalg.norm(npp, axis=1)
+        ok = ln > 0.3
+        u = npp[ok] / ln[ok, None]
+        A = np.zeros((3, 3))
+        y = np.zeros(3)
+        for wgt, uu, cc in ((a[ok], u, c[ok]),):
+            Q = P[None] - np.einsum("ni,nj->nij", uu, uu)  # projector normal to the line, in the plane
+            A = (Q * wgt[:, None, None]).sum(0)
+            y = np.einsum("nij,nj->i", Q * wgt[:, None, None], cc)
+        A += np.outer(ax, ax)  # fix the free coordinate along the axis
+        y += ax * (ax @ cen)
+        p = np.linalg.solve(A, y)
+        r = (c - p) @ P
+        r_hat = r / np.maximum(np.linalg.norm(r, axis=1), 1e-12)[:, None]
+        score = float((a * np.abs((n * r_hat).sum(1))).sum() / a.sum())
+        if best is None or score > best[0]:
+            best = (score, p, ax)
+    return best[1], best[2]
+
+
+def side_weight(vertices, faces, point, axis, ramp: float = 0.3):
+    """Per face: 1 where the face normal points away from the axis line
+    (``n . r_hat >= ramp``), 0 where it is tangential or points towards the
+    axis (the bore), smooth in between."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    n, _ = face_normals(v, f)
+    P = np.eye(3) - np.outer(axis, axis)
+    r = (v[f].mean(1) - point) @ P
+    r_hat = r / np.maximum(np.linalg.norm(r, axis=1), 1e-12)[:, None]
+    return smoothstep((n * r_hat).sum(1) / ramp)
+
+
+def _k_ring(mask, faces, n, k):
+    m = mask.astype(float)
+    for _ in range(k):
+        m = _ring_mean(m, faces, n)
+    return m > 0
+
+
+def overlap_samples(vertices, faces, n: int = 50_000, seed: int = 0, return_marks: bool = False, reference=None,
+                    per_face: bool = False, n_jitter: int = 4, exclude=None):
+    """Self-overlap estimate on a mesh: ``n`` area-uniform surface samples,
+    each casting a ray along its face's inward normal from just inside the
+    surface; a sample counts when the hit sequence is not a clean
+    exit / entry alternation (``overlap_rays``). With ``reference`` (the
+    vertices of the same mesh before an operation) the same barycentric
+    samples are tested on it too, and only samples clean there but not after
+    count: overlaps the operation created, not defects of the input.
+    With ``per_face`` four fixed points per face are added, so no face, however
+    small, goes untested. Returns (count, samples tested) and, with
+    ``return_marks``, a vertex mask of the sampled and offending faces.
+    ``exclude`` (vertex mask, e.g. ``input_defect_zone`` of the input) drops
+    samples on faces touching it."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    nrm, a = face_normals(v, f)
+    rng = np.random.default_rng(seed)
+    fi = rng.choice(len(f), size=n, p=a / a.sum())
+    b1, b2 = rng.random(n), rng.random(n)
+    fl = b1 + b2 > 1
+    b1[fl], b2[fl] = 1 - b1[fl], 1 - b2[fl]
+    # keep samples off the face's edges (every barycentric weight >= 0.01): a ray
+    # started on an edge runs along the neighbouring face and its hit list is
+    # not reliable; a real overlap covers area, not only edge lines
+    bw = 0.01 + 0.97 * np.c_[1 - b1 - b2, b1, b2]
+    if per_face:  # plus four fixed points in every face (centroid and towards each corner)
+        fixed = np.array([[1 / 3, 1 / 3, 1 / 3], [0.7, 0.15, 0.15], [0.15, 0.7, 0.15], [0.15, 0.15, 0.7]])
+        real = np.where(a > 0)[0]  # degenerate faces have no normal to cast along
+        fi = np.concatenate([fi, np.repeat(real, len(fixed))])
+        bw = np.vstack([bw, np.tile(fixed, (len(real), 1))])
+    if exclude is not None:  # vertex mask: no samples on faces touching it
+        keep = ~np.asarray(exclude, bool)[f[fi]].any(1)
+        fi, bw = fi[keep], bw[keep]
+    n = len(fi)
+
+    def test(vv):
+        nn, _ = face_normals(vv, f)
+        p = (vv[f[fi]] * bw[:, :, None]).sum(1)
+        d = nn[fi]
+        eps = 1e-5 * (float(np.ptp(vv, 0).max()) or 1.0)
+        o = p - d * eps
+        bad, cul = overlap_rays(vv, f, o, -d)
+        # a flagged ray is re-cast from ``n_jitter`` origins moved sideways by
+        # eps; it counts only if most of them fail too. A ray that slips
+        # through a shared edge or vertex (the BVH test is not watertight)
+        # fails alone; a real overlap covers an area and fails for all.
+        idx = np.where(bad & np.isfinite(o).all(1) & (np.abs(d).sum(1) > 0))[0]
+        if len(idx) and n_jitter:
+            jr = np.random.default_rng(seed + 7919)
+            rep = np.tile(idx, n_jitter)  # all re-casts in one call (one BVH)
+            j = jr.normal(size=(len(rep), 3))
+            j -= np.einsum("ij,ij->i", j, d[rep])[:, None] * d[rep]
+            j *= eps / np.maximum(np.linalg.norm(j, axis=1), 1e-30)[:, None]
+            fails = overlap_rays(vv, f, o[rep] + j, -d[rep])[0].reshape(n_jitter, len(idx)).sum(0)
+            keep = fails * 2 > n_jitter
+            bad[idx[~keep]] = False
+            cul[idx[~keep]] = -1
+        return bad, cul
+
+    bad, cul = test(v)
+    if reference is not None:
+        bad &= ~test(np.asarray(reference, float))[0]
+    if not return_marks:
+        return int(bad.sum()), n
+    mark = np.zeros(len(v), bool)
+    mark[f[fi[bad]].ravel()] = True
+    c = cul[bad]
+    mark[f[c[c >= 0]].ravel()] = True
+    return int(bad.sum()), n, mark
+
+
+def lipschitz(g, vertices, faces, slope: float, k: float = 1.0, up: bool = False, max_iter: int = 1000):
+    """Make a per-vertex field Lipschitz along mesh edges: |g_a - g_b| <=
+    slope * k * |edge|. ``up=False``: the largest field <= g (cliffs are
+    lowered into ramps); ``up=True``: the smallest field >= g (peaks keep
+    their value and get ramped shoulders)."""
+    g = np.array(g, float)
+    v = np.asarray(vertices, float)
+    e = unique_edges(faces)
+    lim = slope * k * np.linalg.norm(v[e[:, 0]] - v[e[:, 1]], axis=1)
+    for _ in range(max_iter):
+        old = g.copy()
+        if up:
+            np.maximum.at(g, e[:, 0], g[e[:, 1]] - lim)
+            np.maximum.at(g, e[:, 1], g[e[:, 0]] - lim)
+        else:
+            np.minimum.at(g, e[:, 0], g[e[:, 1]] + lim)
+            np.minimum.at(g, e[:, 1], g[e[:, 0]] + lim)
+        if np.array_equal(g, old):
+            break
+    return g
+
+
+def thicken_thin(vertices, faces, target_thickness: float, max_step: float, k: float = 1.0, side: str = "both",
+                 margin: float = 0.02, smooth_iter: int = 0, halve_rounds: int = 5, fold_check: bool = True,
+                 clearance: bool = True, defect_ring: int = 3, confirm_seeds: int = 6, final_check=None,
+                 max_slope: float = 0.5,
+                 return_info: bool = False):
+    """Grow a closed, outward-oriented surface where it is thinner than
+    ``target_thickness`` (final units; mesh units times ``k`` = final).
+
+    * ``side = "both"``: every thin surface grows ``g = min((target - t)/2, max_step)``.
+    * ``side = "outer"``: only faces whose normal points away from the part's
+      bore axis (``bore_axis``; weight ``side_weight``: n . r_hat >= 0.3 full,
+      tangential or bore-facing 0) grow, by ``g = min(target - t, max_step)``;
+      a vertex grows by the smallest weight of its faces, so vertices on an
+      edge with a bore or tangential face stay and bore faces keep their plane.
+
+    Input self-intersections (``edge_crossings`` of the input) and their
+    ``defect_ring`` rings do not grow.
+
+    ``t`` is ``face_min_thickness``. ``g`` is 0 where ``t >= target`` (continuous transition), at most the free
+    space outside the surface minus ``margin`` (halved for "both"), and
+    smoothed over ``smooth_iter`` 1-ring rounds (never above its unsmoothed
+    value; ray thickness is noisy near knife edges). The displacement is the
+    plane-constrained least squares of ``retract`` with a negative distance
+    and per-face side weights, capped at ``max_step``, then the flipped-face
+    repair.
+
+    Folds / self-overlap: no edge may pierce a triangle unless it already did
+    in the input (``new_crossings``), no two neighbouring faces may fold over
+    each other (``new_creases``: signed dihedral passing 180 deg), and no surface sample may start a ray
+    outside the solid or see two layers (``overlap_samples`` against the
+    input, samples re-drawn every round). The growth of the vertices of every new
+    crossing edge and triangle and of every offending sample's faces, and of
+    their 1-ring, is halved for
+    ``halve_rounds`` rounds, then set to 0 on that ring (widened by one ring
+    only when it holds no growth any more); the displacement is recomputed
+    every round until no new crossing remains (g = 0 everywhere is the
+    trivial end point, so the loop terminates). The returned vertices always
+    come from the final ``g``.
+
+    Smoothness: with ``max_slope`` the growth field is made Lipschitz along
+    the surface (|dg/ds| <= max_slope): the per-vertex target is raised into
+    ramped shoulders around its peaks, then locks, caps and the fold loop's
+    cuts are lowered into ramps. Without it, growth of up to 0.2 mm next to
+    a fixed vertex 0.02 mm away raises spikes and fins (thin themselves).
+    """
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    nv = len(v)
+    vn0 = vertex_normals(v, f)
+    t = face_min_thickness(v, f) * k
+    if side == "outer":
+        point, axis = bore_axis(v, f)
+        fw = side_weight(v, f, point, axis)
+        vw = np.ones(nv)  # a vertex grows only if every adjacent face may (edges with the bore stay)
+        for j in range(3):
+            np.minimum.at(vw, f[:, j], fw)
+        g_raw = np.clip(target_thickness - t, 0.0, max_step) * vw
+        share = 1.0
+    elif side == "both":
+        fw, point, axis = None, None, None
+        g_raw = np.clip((target_thickness - t) / 2, 0.0, max_step)
+        share = 0.5
+    else:
+        raise ValueError(f"side must be 'outer' or 'both', not {side!r}")
+    g_raw = np.where(np.isfinite(g_raw), g_raw, 0.0)
+    # input self-intersections (edges piercing triangles): no growth within
+    # ``defect_ring`` rings of them, so they neither spread nor get re-counted
+    edges = unique_edges(f)
+    base_pairs = edge_crossings(v, f, edges)
+    base_v = _crossing_vertices(base_pairs, edges, f, nv)
+    if defect_ring and base_v.any():
+        g_raw[_k_ring(base_v, f, nv, defect_ring)] = 0.0
+    grow = g_raw > 0
+    g = g_raw.copy()
+    if grow.any():
+        if clearance:
+            oc = outward_clearance(v, f) * k
+            g = np.minimum(g, np.clip((oc - margin) * share, 0.0, None))
+        cap = g.copy()
+        for _ in range(smooth_iter):
+            g = np.minimum(_ring_mean(g, f, nv), cap)
+        if max_slope:
+            # growth may change by at most ``max_slope`` mm per mm along the surface: peaks get
+            # ramped shoulders, then every cap / lock / zero becomes a ramp, so no spike or fin forms
+            lock_ok = (vw > 0) if side == "outer" else np.ones(nv, bool)
+            if defect_ring and base_v.any():
+                lock_ok &= ~_k_ring(base_v, f, nv, defect_ring)
+            up = lipschitz(g, v, f, max_slope, k, up=True)
+            g = np.where(lock_ok, np.minimum(up, max_step), 0.0)
+            if clearance:
+                g = np.minimum(g, np.clip((oc - margin) * share, 0.0, None))
+            g = lipschitz(g, v, f, max_slope, k)
+
+    def displace(gg):
+        # vertices that do not grow are locked: the flip repair may not drag them along
+        # faces may not turn by more than ~75 deg (a nearly-perpendicular turn folds the surface
+        # without reversing a normal)
+        return retract(v, f, -gg / k, max_factor=1.0, return_info=True, cap_abs=max_step / k, face_weight=fw,
+                       locked=gg <= 0, min_cos=0.25)
+
+    rounds, ring_k = 0, 1
+    out, info = displace(g)
+    new_pairs: set = set()
+    n_samp = int(min(800_000, max(20_000, 8 * len(f))))
+    fpairs = edge_face_pairs(f)
+    cmark = np.zeros(nv, bool)
+    zone = input_defect_zone(v, f)  # fixed: never reassigned in the loop
+    while fold_check and grow.any():
+        new_pairs = new_crossings(v, out, f, edges, base_pairs)
+        cmark = new_creases(v, out, f, pairs=fpairs)
+        smark = np.zeros(nv, bool)
+        n_bad = 0
+        # a clean result must hold on the caller's acceptance sample set (``final_check``) and on
+        # several further sample sets re-drawn every round
+        checks = ([] if final_check is None else [(int(final_check[1]), int(final_check[0]), True)])
+        checks += [(n_samp, 1000 * rounds + extra + 1, extra == 0) for extra in range(confirm_seeds)]
+        for n_c, seed_c, pf in checks:
+            n_bad, _, smark = overlap_samples(out, f, n=n_c, seed=seed_c, return_marks=True, reference=v,
+                                              per_face=pf, exclude=zone)
+            if n_bad:
+                break
+        if not new_pairs and n_bad == 0 and not cmark.any():
+            break
+        if not (g > 0).any():
+            raise RuntimeError("thicken_thin: new overlaps with zero growth (should not happen)")
+        rounds += 1
+        mark = _crossing_vertices(new_pairs, edges, f, nv) | smark | cmark
+        if rounds <= halve_rounds:
+            g[_k_ring(mark, f, nv, 1)] *= 0.5
+        else:
+            zring = _k_ring(mark, f, nv, ring_k)
+            if not (g[zring] > 0).any():
+                ring_k += 1  # no growth left where it crosses: widen (guarantees termination)
+                zring = _k_ring(mark, f, nv, ring_k)
+            g[zring] = 0.0
+        if max_slope:
+            g = lipschitz(g, v, f, max_slope, k)
+        out, info = displace(g)
+    folded = _crossing_vertices(new_pairs, edges, f, nv) | cmark
+    if not return_info:
+        return out
+    t_after = face_min_thickness(out, f, reference=v) * k  # same estimator and ray lines as thickness_before
+    disp = out - v
+    bore_disp = bore_abs = 0.0
+    if fw is not None and (fw < 1e-6).any():
+        nf, _ = face_normals(v, f)
+        bf = fw < 1e-6
+        # motion of bore-face vertices along the bore face's outward normal (towards the axis, i.e.
+        # into the bore); negative values open the bore and are not counted
+        nd = np.einsum("fj,fkj->fk", nf[bf], disp[f[bf]])
+        bore_disp = float(np.clip(nd, 0, None).max(initial=0.0)) * k
+        bore_abs = float(np.abs(nd).max(initial=0.0)) * k
+    info.update(thickened_fraction=float((g > 0).mean()), thickness_before=t, thickness_after=t_after,
+                fold_rounds=rounds, folded_vertices=int(folded.sum()) if fold_check else -1,
+                new_crossings=len(new_pairs), input_crossings=len(base_pairs),
+                input_defect_zone_vertices=int(zone.sum()) if fold_check else 0,
+                preexisting_overlap_vertices=int(base_v.sum()),
+                clearance_limited=int((grow & (g < g_raw - 1e-12)).sum()),
+                bore_side_max_disp=bore_disp, bore_side_max_abs_disp=bore_abs, side=side,
+                bore_point=None if point is None else point.tolist(),
+                bore_axis=None if axis is None else axis.tolist())
+    return out, info
+
+
+def thickness_guard_weight(thickness_final, delta_final, thin_guard: float, ramp: float = 0.1):
+    """0 where final thickness < thin_guard + 2 delta, rising smoothly to 1 over
+    ``ramp`` (final mm)."""
+    th = np.asarray(thickness_final, float)
+    lim = thin_guard + 2 * np.asarray(delta_final, float)
+    return smoothstep((th - lim) / ramp)
+
+
+def weighted_percentile(values, weights, q: float) -> float:
+    ok = np.isfinite(values)
+    v, w = np.asarray(values)[ok], np.asarray(weights)[ok]
+    o = np.argsort(v)
+    c = np.cumsum(w[o])
+    return float(v[o][np.searchsorted(c, q / 100 * c[-1])])
+
+
+# --------------------------------------------------------------------------
+# zones
+# --------------------------------------------------------------------------
+
+
+def sphere_zone_mask(vertices, center, radius: float, tol: float, falloff: float = 0.0) -> np.ndarray:
+    """Weight 1 inside the solid ball ``|v - c| <= radius + tol``, smooth falloff
+    to 0 at ``radius + tol + falloff``."""
+    r = np.linalg.norm(np.asarray(vertices, float) - np.asarray(center, float), axis=1)
+    edge = radius + tol
+    if falloff <= 0:
+        return (r <= edge).astype(float)
+    return 1.0 - smoothstep((r - edge) / falloff)
+
+
+def socket_vertices(vertices, normals, center, r_lo: float, r_hi: float, min_inward: float = 0.5):
+    """Mask of vertices on a concave spherical socket around ``center``: radius in
+    [r_lo, r_hi] and outward surface normal pointing towards the centre."""
+    q = np.asarray(vertices, float) - np.asarray(center, float)
+    r = np.linalg.norm(q, axis=1)
+    u = q / np.where(r == 0, 1, r)[:, None]
+    return (r >= r_lo) & (r <= r_hi) & ((-u * normals).sum(1) >= min_inward)
+
+
+def polar_angle_deg(vertices, center, axis) -> np.ndarray:
+    """Angle between (v - c) and the socket's mouth axis, degrees (0 = mouth)."""
+    q = np.asarray(vertices, float) - np.asarray(center, float)
+    u = q / np.maximum(np.linalg.norm(q, axis=1), 1e-12)[:, None]
+    ax = np.asarray(axis, float) / np.linalg.norm(axis)
+    return np.degrees(np.arccos(np.clip(u @ ax, -1, 1)))
+
+
+def socket_target_radius(vertices, center, axis, theta_rim_deg: float, band_deg: float, blend_deg: float,
+                         r_interior: float, overhang_extra: float = 0.0, down_dir=None,
+                         overhang_deg: float = 45.0, overhang_ramp_deg: float = 5.0, r_band: float | None = None):
+    """Target radius per vertex for socket re-profiling (NaN = leave as is).
+
+    * theta < theta_rim: outside the socket, NaN.
+    * mouth band theta_rim .. theta_rim + band: current radius (unchanged), or
+      ``r_band`` when given (numeric lip).
+    * blend over ``blend_deg`` to ``r_interior`` (+ ``overhang_extra`` where the
+      socket surface normal, ``-(v - c)``, points within ``90 - overhang_deg``
+      degrees of ``down_dir``, i.e. downward by more than overhang_deg from the
+      horizontal; smooth over ``overhang_ramp_deg``).
+    """
+    v = np.asarray(vertices, float)
+    c = np.asarray(center, float)
+    q = v - c
+    r = np.linalg.norm(q, axis=1)
+    u = q / np.maximum(r, 1e-12)[:, None]
+    th = polar_angle_deg(v, c, axis)
+    b = smoothstep((th - theta_rim_deg - band_deg) / max(blend_deg, 1e-9))
+    target = np.full(len(v), r_interior, float)
+    if overhang_extra and down_dir is not None:
+        dn = np.asarray(down_dir, float) / np.linalg.norm(down_dir)
+        below = np.degrees(np.arcsin(np.clip((-u) @ dn, -1, 1)))  # angle of the normal below horizontal
+        target = target + overhang_extra * smoothstep((below - overhang_deg) / overhang_ramp_deg)
+    base = r if r_band is None else np.full(len(v), float(r_band))
+    out = base + b * (target - base)
+    out[th < theta_rim_deg] = np.nan
+    return out
+
+
+def reprofile_socket(vertices, center, r_target_fn) -> np.ndarray:
+    """Move vertices radially (about ``center``) to ``r_target_fn(vertices)``;
+    NaN targets leave the vertex where it is."""
+    v = np.asarray(vertices, float)
+    c = np.asarray(center, float)
+    rt = np.asarray(r_target_fn(v), float)
+    q = v - c
+    r = np.linalg.norm(q, axis=1)
+    ok = np.isfinite(rt) & (r > 0)
+    out = v.copy()
+    out[ok] = c + q[ok] * (rt[ok] / r[ok])[:, None]
+    return out
+
+
+# --------------------------------------------------------------------------
+# bounded solve
+# --------------------------------------------------------------------------
+
+
+def solve_deltas(keys, equations, delta_max: float, w: float, fixed: dict | None = None):
+    """Per-part retraction from joint equations ``delta_a + delta_b = rhs``.
+
+    Minimises ``sum delta^2 + w * sum residual^2`` with ``0 <= delta <= delta_max``
+    over the free parts; parts in ``fixed`` keep their given value (moved to the
+    right-hand side). ``equations`` = [(a, b, rhs)]. Returns (deltas dict,
+    residuals list in equation order, residual = delta_a + delta_b - rhs).
+    """
+    from scipy.optimize import lsq_linear
+
+    fixed = dict(fixed or {})
+    free = [k for k in keys if k not in fixed]
+    ix = {k: i for i, k in enumerate(free)}
+    rows, rhs = [], []
+    for a, b, r in equations:
+        row = np.zeros(len(free))
+        rr = r
+        for k in (a, b):
+            if k in ix:
+                row[ix[k]] += 1
+            else:
+                rr -= fixed.get(k, 0.0)
+        rows.append(row * np.sqrt(w))
+        rhs.append(rr * np.sqrt(w))
+    A = np.vstack(rows + [np.eye(len(free))]) if free else np.zeros((0, 0))
+    y = np.concatenate([rhs, np.zeros(len(free))])
+    out = dict(fixed)
+    if free:
+        sol = lsq_linear(A, y, bounds=(0.0, delta_max), method="bvls", tol=1e-12)
+        out.update({k: float(sol.x[ix[k]]) for k in free})
+    res = [out.get(a, 0.0) + out.get(b, 0.0) - r for a, b, r in equations]
+    return out, res

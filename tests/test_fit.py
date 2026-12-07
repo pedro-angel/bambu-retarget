@@ -1,0 +1,424 @@
+"""Tests for tools/meshops.py and the pure parts of tools/fit_plan.py.
+
+Run: uv run --with pytest --with numpy --with scipy --with trimesh --with embreex \
+         --with matplotlib pytest tests/test_fit.py
+"""
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import trimesh
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import fit_plan as FP  # noqa: E402
+import meshops as MO  # noqa: E402
+
+
+def box(extents, subdiv=0):
+    m = trimesh.creation.box(extents=extents)
+    for _ in range(subdiv):
+        m = m.subdivide()
+    return np.asarray(m.vertices, float), np.asarray(m.faces)
+
+
+def test_cube_retract_every_face_including_edges():
+    v, f = box((1, 1, 1), subdiv=3)
+    out, info = MO.retract(v, f, 0.05, return_info=True)
+    # every vertex lies on the surface of the cube of half-size 0.45
+    cheb = np.abs(out).max(1)
+    assert np.all(np.abs(cheb - 0.45) <= 0.002)
+    # vertices on each original face moved inwards by 0.05 along that face normal
+    for ax in range(3):
+        for sgn in (1, -1):
+            on = np.isclose(v[:, ax], 0.5 * sgn)
+            assert np.allclose(out[on, ax], 0.45 * sgn, atol=0.002)
+    assert info["flipped"] == 0
+    assert np.linalg.norm(out - v, axis=1).max() <= 2 * 0.05 + 1e-12
+
+
+def test_sphere_retract():
+    m = trimesh.creation.icosphere(subdivisions=4, radius=5.0)
+    v, f = np.asarray(m.vertices), np.asarray(m.faces)
+    out, info = MO.retract(v, f, 0.05, return_info=True)
+    r = np.linalg.norm(out, axis=1)
+    assert abs(r.mean() - 4.95) <= 0.002
+    assert np.all(np.abs(r - 4.95) <= 0.002)
+    assert info["flipped"] == 0
+
+
+def test_socket_reprofile_keeps_mouth_band_and_sets_interior():
+    R = 5.0
+    m = trimesh.creation.icosphere(subdivisions=5, radius=R)
+    v = np.asarray(m.vertices)
+    axis = np.array([0, 0, 1.0])  # mouth towards +z
+    rim, band, blend = 76.0, 12.0, 6.0
+    fn = lambda x: MO.socket_target_radius(x, np.zeros(3), axis, rim, band, blend, R + 0.20)
+    out = MO.reprofile_socket(v, np.zeros(3), fn)
+    th = MO.polar_angle_deg(v, np.zeros(3), axis)
+    r = np.linalg.norm(out, axis=1)
+    in_band = (th >= rim) & (th <= rim + band)
+    assert in_band.sum() > 50
+    assert np.all(np.abs(r[in_band] - R) <= 0.005)  # mouth band as scaled
+    assert np.allclose(out[th < rim], v[th < rim])  # outside the socket untouched
+    interior = th >= rim + band + blend
+    assert np.allclose(r[interior], R + 0.20, atol=1e-9)
+    # the blend is monotone between band and interior
+    mid = (th > rim + band) & (th < rim + band + blend)
+    assert np.all((r[mid] >= R - 1e-9) & (r[mid] <= R + 0.20 + 1e-9))
+
+
+def test_overhang_extra_only_where_normal_points_down_more_than_45deg():
+    R = 5.0
+    m = trimesh.creation.icosphere(subdivisions=5, radius=R)
+    v = np.asarray(m.vertices)
+    axis = np.array([1.0, 0, 0])  # mouth facing +x, so the socket has a ceiling (+z side)
+    down = np.array([0, 0, -1.0])
+    tgt = MO.socket_target_radius(v, np.zeros(3), axis, 76.0, 12.0, 6.0, R + 0.2, overhang_extra=0.1,
+                                  down_dir=down, overhang_deg=45.0, overhang_ramp_deg=5.0)
+    th = MO.polar_angle_deg(v, np.zeros(3), axis)
+    interior = th >= 76 + 12 + 6
+    u = v / np.linalg.norm(v, axis=1)[:, None]
+    below = np.degrees(np.arcsin(np.clip((-u) @ down, -1, 1)))  # socket-normal angle below horizontal
+    assert np.allclose(tgt[interior & (below <= 45)], R + 0.2)
+    assert np.allclose(tgt[interior & (below >= 50)], R + 0.3)
+    assert (interior & (below >= 50)).sum() > 20
+
+
+def test_thin_plate_untouched_by_guard():
+    v, f = box((10, 10, 0.3), subdiv=2)
+    th = MO.local_thickness(v, f)
+    w = MO.thickness_guard_weight(th, 0.05, thin_guard=0.40)
+    # the plate faces read 0.3; only the 0.3 mm side walls read more
+    assert np.median(th[np.isfinite(th)]) == pytest.approx(0.3, abs=0.002)
+    out = MO.retract(v, f, 0.05 * w)
+    big = np.abs(v[:, 2]) > 0.1  # top and bottom faces
+    assert np.allclose(out[big], v[big])
+    assert MO.flipped_faces(v, out, f).sum() == 0
+
+
+def test_protected_zone_has_zero_displacement():
+    m = trimesh.creation.icosphere(subdivisions=4, radius=5.0)
+    v, f = np.asarray(m.vertices), np.asarray(m.faces)
+    c = np.array([0, 0, 5.0])  # zone on the north pole
+    mask = MO.sphere_zone_mask(v, c, 2.0, tol=0.1, falloff=1.0)
+    out = MO.retract(v, f, 0.05 * (1 - mask))
+    inside = np.linalg.norm(v - c, axis=1) <= 2.1
+    assert inside.sum() > 10
+    assert np.allclose(out[inside], v[inside])
+    far = np.linalg.norm(v - c, axis=1) >= 3.1
+    assert np.allclose(np.linalg.norm(out[far], axis=1), 4.95, atol=0.002)
+    assert MO.flipped_faces(v, out, f).sum() == 0
+
+
+def test_fix_flips_removes_inversions():
+    v, f = box((10, 10, 0.3), subdiv=1)
+    out, info = MO.retract(v, f, 0.2, return_info=True)  # more than half the thickness: would invert walls
+    assert info["flipped"] == 0
+    assert MO.flipped_faces(v, out, f).sum() == 0
+
+
+def test_bounded_solve_three_joint_chain():
+    keys = ["A", "B", "C", "D"]
+    eqs = [("A", "B", 0.09), ("B", "C", 0.30), ("C", "D", 0.15)]  # the middle one is infeasible (> 2 delta_max)
+    d, res = MO.solve_deltas(keys, eqs, delta_max=0.10, w=100.0)
+    assert all(0 <= d[k] <= 0.10 + 1e-12 for k in keys)
+    assert len(res) == 3
+    assert abs(res[0]) < 0.02 and abs(res[2]) < 0.02
+    assert res[1] < -0.02  # reported, not hidden
+    for (a, b, r), rr in zip(eqs, res):
+        assert rr == pytest.approx(d[a] + d[b] - r)
+
+
+POLICY = {"clearance_cap": 0.20, "press_target": 0.04, "default_delta": 0.03, "delta_max": 0.10,
+          "thin_guard": 0.40, "w": 100.0, "bias": 0.0}
+
+
+def test_plan_inherited_pinned_and_default():
+    parts = {"post": {}, "coat": {}, "arm": {}, "arm2": {"inherit": "arm"}, "cuff": {}, "hat": {},
+             "eye": {}, "head": {}}
+    joints = [{"a": "post", "b": "coat", "type": "clearance", "status": "verified"},
+              {"a": "arm", "b": "coat", "type": "clearance", "status": "verified"},
+              {"a": "eye", "b": "head", "type": "eye_socket", "status": "verified"},
+              {"a": "cuff", "b": "arm", "type": "clearance", "status": "unverified"},
+              {"a": "hat", "b": "head", "type": "clearance", "status": "approx"}]
+    gaps = {0: 0.16, 1: 0.11}
+    thick = {"cuff": 0.7, "post": 2.0, "coat": 2.0, "arm": 2.0, "arm2": 2.0, "hat": 2.0, "eye": 20, "head": 2}
+    out, rows = FP.plan_deltas(parts, joints, gaps, thick, POLICY, s=0.43)
+    assert out["arm2"]["delta"] == out["arm"]["delta"] and out["arm2"]["source"] == "inherited"
+    assert out["cuff"] == {"delta": 0.0, "source": "pinned", "why": out["cuff"]["why"]}  # 0.7*0.43 < 0.40
+    assert out["eye"]["delta"] == 0.0 and out["eye"]["source"] == "pinned"
+    assert out["hat"]["delta"] == 0.03 and out["hat"]["source"] == "default"
+    assert out["head"]["source"] == "default"
+    r0 = rows[0]
+    assert r0["target"] == pytest.approx(0.16)
+    assert out["post"]["delta"] + out["coat"]["delta"] == pytest.approx(0.16 - 0.43 * 0.16, abs=0.002)
+
+
+def test_plan_never_negative_rhs():
+    parts = {"a": {}, "b": {}}
+    joints = [{"a": "a", "b": "b", "type": "clearance", "status": "verified"}]
+    out, rows = FP.plan_deltas(parts, joints, {0: 0.5}, {}, POLICY, s=0.9)  # 0.2 - 0.45 < 0
+    assert rows[0]["rhs"] == 0.0
+    assert out["a"]["delta"] == 0.0 and out["b"]["delta"] == 0.0
+
+
+def test_unknown_part_key_exits_naming_it():
+    doc = {"parts": {"1:0": {}}, "joint": [{"a": "1:0", "b": "9:9", "type": "press", "status": "verified"}]}
+    with pytest.raises(SystemExit) as e:
+        FP.validate_joints(doc, {"1:0": "normal_part"})
+    assert "9:9" in str(e.value.code)
+
+
+def test_modifier_part_rejected():
+    doc = {"parts": {"1:0": {}, "1:1": {}}, "joint": []}
+    with pytest.raises(SystemExit) as e:
+        FP.validate_joints(doc, {"1:0": "normal_part", "1:1": "modifier_part"})
+    assert "1:1" in str(e.value.code)
+
+
+def test_height_scale_rule():
+    assert FP.height_scale(50.0, 116.495, 0.03, 0.04) == pytest.approx(50.07 / 116.495)
+
+
+def test_merge_and_write_back_order():
+    v, f = box((1, 1, 1))
+    # duplicate every vertex: faces use the copies for half the faces
+    v2 = np.vstack([v, v])
+    f2 = f.copy()
+    f2[::2] += len(v)
+    vm, fm, inv = MO.merge_vertices(v2, f2)
+    assert len(vm) == len(v)
+    assert np.allclose(vm[inv], v2)
+    out = MO.retract(vm, fm, 0.05)[inv]
+    assert out.shape == v2.shape
+    assert np.allclose(out[: len(v)], out[len(v):])
+
+
+def test_extreme_delta_follows_thickness_guard():
+    h = np.array([10.0, 10.0, 5.0])  # two vertices at the extreme
+    thick = np.array([5.0, 5.0, 5.0])
+    assert FP.extreme_delta(h, thick, 0.04, 1.0, POLICY | {"thin_ramp": 0.1}) == pytest.approx(0.04)
+    thick = np.array([5.0, 0.3, 5.0])  # one extreme vertex is thin: it does not move
+    assert FP.extreme_delta(h, thick, 0.04, 1.0, POLICY | {"thin_ramp": 0.1}) == pytest.approx(0.0)
+
+
+# ---- thickening of parts pinned as thin
+
+
+def test_thicken_thin_plate_reaches_target():
+    v, f = box((6, 6, 0.25), subdiv=4)
+    out, info = MO.thicken_thin(v, f, 0.45, 0.13, return_info=True)
+    top = v[:, 2] > 0
+    mid = (np.abs(v[:, 0]) < 2) & (np.abs(v[:, 1]) < 2)  # away from the side walls
+    th = out[mid & top, 2].min() - out[mid & ~top, 2].max()
+    assert th == pytest.approx(0.45, abs=0.01)
+    assert info["flipped"] == 0 and MO.flipped_faces(v, out, f).sum() == 0
+
+
+def test_thicken_leaves_thick_plate_untouched():
+    v, f = box((6, 6, 0.6), subdiv=2)
+    out = MO.thicken_thin(v, f, 0.45, 0.13)
+    assert np.allclose(out, v)
+
+
+def wedge(length=4.0, height=0.6, width=3.0, n=40):
+    """Closed wedge prism: thickness tapers linearly from `height` at x=0 to 0 at x=length."""
+    xs = np.linspace(0, length, n)
+    ys = np.array([-width / 2, width / 2])
+    top = [(x, y, height * (1 - x / length) / 2) for x in xs for y in ys]
+    bot = [(x, y, -height * (1 - x / length) / 2) for x in xs for y in ys]
+    v = np.array(top + bot)
+    nt = len(top)
+    idx = lambda i, j: 2 * i + j
+    f = []
+    for i in range(n - 1):
+        a, b, c, d = idx(i, 0), idx(i, 1), idx(i + 1, 0), idx(i + 1, 1)
+        f += [[a, c, b], [b, c, d]]  # top (normal +z)
+        f += [[a + nt, b + nt, c + nt], [b + nt, d + nt, c + nt]]  # bottom
+        f += [[a, a + nt, c], [c, a + nt, c + nt]]  # side y = -w/2
+        f += [[b, d, b + nt], [d, d + nt, b + nt]]  # side y = +w/2
+    f += [[0, 1, nt], [1, nt + 1, nt]]  # back face x = 0
+    m = trimesh.Trimesh(v, np.array(f), process=False)
+    if m.volume < 0:
+        m.invert()
+    # weld the knife edge (top and bottom rows coincide at x = length)
+    vm, fm, _ = MO.merge_vertices(np.asarray(m.vertices), np.asarray(m.faces))
+    keep = (fm[:, 0] != fm[:, 1]) & (fm[:, 1] != fm[:, 2]) & (fm[:, 0] != fm[:, 2])
+    return vm, fm[keep]
+
+
+def test_thicken_wedge_capped_and_no_flips():
+    v, f = wedge()
+    out, info = MO.thicken_thin(v, f, 0.45, 0.13, return_info=True)
+    d = np.linalg.norm(out - v, axis=1)
+    assert d.max() <= 0.13 + 1e-9
+    assert d.max() > 0.1  # it did grow near the tip
+    assert MO.flipped_faces(v, out, f).sum() == 0
+    # no surface passes through another
+    assert len(MO.new_crossings(v, out, f)) == 0
+    assert MO.overlap_samples(out, f, reference=v)[0] == 0
+
+
+def test_only_parts_pinned_thin_get_thicken():
+    parts = {"cuff": {}, "eye": {}, "arm": {}}
+    joints = [{"a": "eye", "b": "arm", "type": "eye_socket", "status": "verified"}]
+    pol = POLICY | {"thin_thicken_to": 0.45, "thin_thicken_max": 0.13}
+    out, _ = FP.plan_deltas(parts, joints, {}, {"cuff": 0.7, "eye": 20.0, "arm": 2.0}, pol, s=0.43)
+    # plan_deltas only pins; the thicken mark is added by mark_thicken
+    FP.mark_thicken(out, pol)
+    assert out["cuff"]["thicken"] == {"to": 0.45, "max": 0.13, "side": "both"}
+    assert "thicken" not in out["eye"] and "thicken" not in out["arm"]
+    out2, _ = FP.plan_deltas(parts, joints, {}, {"cuff": 0.7}, pol | {"thin_thicken_to": 0.0}, s=0.43)
+    FP.mark_thicken(out2, pol | {"thin_thicken_to": 0.0})
+    assert "thicken" not in out2["cuff"]
+
+
+def c_ring(r_in=5.0, height=3.0, n_phi=160, n_z=6, gap_deg=60.0):
+    """Closed C-shaped ring around +z: inner radius r_in; wall 1.0 mm in the
+    middle tapering to 0.25 mm over the last 40 deg at both tips."""
+    phis = np.radians(np.linspace(gap_deg / 2, 360 - gap_deg / 2, n_phi))
+    span = phis[-1] - phis[0]
+    dist_tip = np.minimum(phis - phis[0], phis[-1] - phis)
+    wall = 0.25 + 0.75 * np.clip(dist_tip / np.radians(40), 0, 1)
+    zs = np.linspace(-height / 2, height / 2, n_z)
+    def grid(radius):
+        return np.array([[r * np.cos(p), r * np.sin(p), z] for z in zs for p, r in zip(phis, radius)])
+    inner = grid(np.full(n_phi, r_in))
+    outer = grid(r_in + wall)
+    v = np.vstack([inner, outer])
+    N = n_phi * n_z
+    I_ = lambda iz, ip: iz * n_phi + ip
+    f = []
+    for iz in range(n_z - 1):
+        for ip in range(n_phi - 1):
+            a, b, c, d = I_(iz, ip), I_(iz, ip + 1), I_(iz + 1, ip), I_(iz + 1, ip + 1)
+            f += [[a, c, b], [b, c, d]]                      # inner wall
+            f += [[a + N, b + N, c + N], [b + N, d + N, c + N]]  # outer wall
+    for ip in range(n_phi - 1):
+        for iz, flip in ((0, False), (n_z - 1, True)):
+            a, b = I_(iz, ip), I_(iz, ip + 1)
+            q = [[a, b, a + N], [b, b + N, a + N]]
+            f += [t[::-1] for t in q] if flip else q
+    for ip, flip in ((0, False), (n_phi - 1, True)):
+        for iz in range(n_z - 1):
+            a, c = I_(iz, ip), I_(iz + 1, ip)
+            q = [[a, a + N, c], [c, a + N, c + N]]
+            f += [t[::-1] for t in q] if flip else q
+    m = trimesh.Trimesh(v, np.array(f), process=False)
+    assert m.is_watertight
+    if m.volume < 0:
+        m.invert()
+    return np.asarray(m.vertices), np.asarray(m.faces), r_in, wall, n_phi, n_z
+
+
+def test_c_ring_outer_side_only():
+    v, f, r_in, wall, n_phi, n_z = c_ring()
+    out, info = MO.thicken_thin(v, f, 0.45, 0.20, side="outer", return_info=True)
+    N = n_phi * n_z
+    rad = lambda x: np.linalg.norm(x[:, :2], axis=1)
+    assert np.all(np.abs(rad(out[:N]) - r_in) <= 0.005)  # bore unchanged
+    assert info["bore_side_max_disp"] <= 0.005
+    assert abs(np.dot(info["bore_axis"], [0, 0, 1])) > 0.99
+    # mid-height outer vertices in the thin tip zones reach the target; the end
+    # column (on the edge with the tangential end face) may follow its
+    # neighbours outwards but never inwards
+    iz = n_z // 2
+    tips = np.where((wall < 0.45) & (np.arange(n_phi) > 0) & (np.arange(n_phi) < n_phi - 1))[0]
+    assert len(tips) >= 4
+    new_wall = rad(out[N + iz * n_phi + tips]) - r_in
+    assert np.all(np.abs(new_wall - 0.45) <= 0.02)
+    end = rad(out[N + iz * n_phi + np.array([0, n_phi - 1])]) - r_in  # outer edge of the tip end face
+    assert np.all((end >= 0.25 - 0.002) & (end <= 0.45 + 0.02))
+    assert info["folded_vertices"] == 0 and MO.flipped_faces(v, out, f).sum() == 0
+    assert MO.overlap_samples(out, f, reference=v)[0] == 0
+    assert len(MO.new_crossings(v, out, f)) == 0
+
+
+def test_folds_resolved_to_zero():
+    """Two thin plates 0.1 apart: growth without the clearance cap and without
+    the fold check makes them overlap; with the fold check (cap still off, so
+    only the fold loop can stop it) the result has zero overlaps."""
+    a = trimesh.creation.box(extents=(6, 6, 0.25))
+    a.apply_translation((0, 0, 0.175))
+    b = trimesh.creation.box(extents=(5, 5.5, 0.25))  # not coplanar with a
+    b.apply_translation((0, 0, -0.175))
+    m = trimesh.util.concatenate([a.subdivide().subdivide().subdivide(), b.subdivide().subdivide().subdivide()])
+    v, f = np.asarray(m.vertices), np.asarray(m.faces)
+    assert MO.overlap_samples(v, f)[0] == 0  # the input is clean
+    naive = MO.thicken_thin(v, f, 0.45, 0.2, smooth_iter=0, fold_check=False, clearance=False)
+    assert MO.overlap_samples(naive, f)[0] > 0  # naive growth overlaps
+    out, info = MO.thicken_thin(v, f, 0.45, 0.2, clearance=False, return_info=True)
+    assert info["fold_rounds"] > 0 and info["folded_vertices"] == 0
+    assert MO.overlap_samples(out, f, seed=99)[0] == 0
+    assert MO.flipped_faces(v, out, f).sum() == 0
+    # with the clearance cap the plates stop short of each other at once
+    out2, info2 = MO.thicken_thin(v, f, 0.45, 0.2, return_info=True)
+    assert MO.overlap_samples(out2, f, seed=99)[0] == 0
+
+
+def test_numeric_lip_band_radius():
+    R = 5.0
+    m = trimesh.creation.icosphere(subdivisions=5, radius=R)
+    v = np.asarray(m.vertices)
+    axis = np.array([0, 0, 1.0])
+    rim, band, blend = 76.0, 12.0, 6.0
+    r_ball, lip = 4.9, 0.06
+    r_band = (r_ball - lip) / np.sin(np.radians(rim))
+    tgt = MO.socket_target_radius(v, np.zeros(3), axis, rim, band, blend, r_ball + 0.2, r_band=r_band)
+    th = MO.polar_angle_deg(v, np.zeros(3), axis)
+    in_band = (th >= rim) & (th <= rim + band)
+    assert np.allclose(tgt[in_band], r_band)
+    # opening radius at the rim = r_ball - lip
+    assert r_band * np.sin(np.radians(rim)) == pytest.approx(r_ball - lip)
+    assert FP.lip_target(0.06, 0.15, 0.43) == 0.06
+    assert FP.lip_target("scaled", 0.15, 0.43) == pytest.approx(0.0645)
+    with pytest.raises(SystemExit):
+        FP.lip_target("wide", 0.15, 0.43)
+
+
+def test_component_scale_must_be_one():
+    FP.check_component_scale("1:0", np.eye(4))
+    m = np.diag([0.5, 0.5, 0.5, 1.0])
+    with pytest.raises(SystemExit) as e:
+        FP.check_component_scale("1:2", m)
+    assert "1:2" in str(e.value.code) and "0.5" in str(e.value.code)
+
+
+def test_many_ray_meshes_do_not_crash():
+    """Regression: every ray query used to build a new embree scene; embreex
+    scenes are freed only by the cyclic GC and a few hundred of them crashed
+    the process (exit 139). Run in a child process so a crash fails the test
+    instead of killing pytest."""
+    import subprocess
+    code = (
+        "import sys, numpy as np, trimesh; sys.path.insert(0, %r)\n"
+        "import meshops as MO\n"
+        "m = trimesh.creation.icosphere(3); v = np.asarray(m.vertices); f = np.asarray(m.faces)\n"
+        "o = np.zeros((8, 3)); d = np.tile([1.0, 0, 0], (8, 1))\n"
+        "for i in range(1500):\n"
+        "    t, _ = MO._ray_first(v * (1 + 1e-6 * i), f, o, d)\n"
+        "    assert np.isfinite(t).all()\n"
+        "    MO.overlap_rays(v * (1 - 1e-6 * i), f, o, d)\n"
+        "print('ok')\n" % str(Path(__file__).resolve().parents[1] / "tools"))
+    import shutil
+    runs = [[sys.executable, "-c", code]]
+    if shutil.which("uv"):  # the tools' PEP-723 runs resolve to Python 3.14, where the crash was seen
+        runs.append(["uv", "run", "-q", "--python", "3.14", "--with", "numpy==2.5.5", "--with", "scipy==1.18.1",
+                     "--with", "trimesh==5.2.2", "--with", "embreex==4.4.0.post1", "python", "-c", code])
+    for cmd in runs:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        assert r.returncode == 0 and r.stdout.strip() == "ok", (cmd[:5], r.returncode, r.stderr[-500:])
+
+
+def test_bad_rays_and_mesh_fail_cleanly():
+    v, f = box((1, 1, 1), 1)
+    o = np.array([[0.0, 0, 0], [np.nan, 0, 0], [0.0, 0, 0]])
+    d = np.array([[1.0, 0, 0], [1.0, 0, 0], [0, 0, 0]])
+    t, tri = MO._ray_first(v, f, o, d)
+    assert np.isfinite(t[0]) and np.isinf(t[1]) and np.isinf(t[2])
+    vb = v.copy()
+    vb[0] = np.nan
+    with pytest.raises(ValueError):
+        MO._ray_first(vb, f, o[:1], d[:1])
