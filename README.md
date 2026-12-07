@@ -36,6 +36,10 @@ bambu-retarget all models/<name>/job.toml
 
 Inputs live in the project under `models/<name>/`; outputs go to `build/<name>/` and `out/<name>/`. Paths in `job.toml` are relative to the project directory.
 
+## Versions
+
+The manifest declares no version: Claude Code uses the commit as the version, so every merge to `main` is an update. Machines with auto-update enabled for the marketplace receive it on their own; otherwise run `claude plugin marketplace update pedro-angel` and `claude plugin update bambu-retarget@pedro-angel`.
+
 ## Development
 
 `make test` (unit tests), `make validate` (manifest), `make test-e2e E2E_JOB=<project>/models/<name>/job.toml` (retarget, slice and verify a real job; needs BambuStudio).

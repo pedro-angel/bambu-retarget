@@ -1,6 +1,5 @@
 {
   "name": "bambu-retarget",
-  "version": "0.1.0",
   "description": "Re-target a multi-part Bambu Studio 3MF to one plate on a Bambu Lab A1 with AMS: by-object printing, another layer height, a target assembled height, and joint clearances restored after scaling. Three agents plus the tools they run.",
   "author": {
     "name": "pedro-angel"
