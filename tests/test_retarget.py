@@ -379,7 +379,28 @@ def test_gcode_non_contiguous_filament_block():
 def test_gcode_object_taller_than_rod_before_last():
     objs = [(10, 1, 26.0), (20, 2, 30.0)]
     ctx = dict(CTX, predicted_max_height=30.0)
-    assert failed(gcode(objects=objs), ctx) == {"earlier_objects_below_rod"}
+    assert failed(gcode(objects=objs), ctx) == {"earlier_objects_below_height_limit"}
+    # no later object in its Y band: the slicer's limit is the lid height
+    assert failed(gcode(objects=objs), dict(ctx, height_limits={1: 256.0})) == set()
+
+
+def test_earlier_object_is_placed_in_front(tmp_path):
+    r = rt.retarget(make_job(tmp_path))
+    first, last = r["objects"]
+    assert (first["side"], last["side"]) == ("front", "back")
+    assert first["footprint_bbox"][3] < last["footprint_bbox"][1]
+
+
+def test_compact_placement_keeps_rule_and_moves_to_centre(tmp_path):
+    job = make_job(tmp_path)
+    far = rt.retarget(job)
+    (tmp_path / "job.toml").write_text((tmp_path / "job.toml").read_text().replace(
+        "margin = 3.0", 'margin = 3.0\nplacement = "compact"\ncompact_extra = 10.0'))
+    near = rt.retarget(Job(tmp_path / "job.toml"))
+    need = near["rule"]["pairs"][0]["required"]
+    assert near["rule"]["ok"] and [v["limit"] for v in near["rule"]["vertical"]] == [v["limit"] for v in far["rule"]["vertical"]]
+    assert need + 10.0 <= near["rule"]["pairs"][0]["hull_distance"] < need + 10.1
+    assert near["rule"]["pairs"][0]["hull_distance"] < far["rule"]["pairs"][0]["hull_distance"]
 
 
 def test_gcode_extents_outside_plate():
