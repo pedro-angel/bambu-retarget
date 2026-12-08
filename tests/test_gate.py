@@ -100,7 +100,7 @@ def test_approx_and_unverified_listed_not_deciding():
     assert go
     names = [r["name"] for r in rows if not r["decides"]]
     assert any(n.startswith("6:0–2:0") for n in names) and any(n.startswith("7:0–1:0") for n in names)
-    md = G.render_report(go, rows, vg_ok(), vf, plan_ok(), "nota")
+    md = G.render_report(rows, vg_ok(), vf, plan_ok(), "nota")
     sec = md.split("## Juntas APROXIMADAS y SIN VERIFICAR")[1]
     assert "6:0–2:0" in sec and "APROXIMADA" in sec and "7:0–1:0" in sec and "SIN VERIFICAR" in sec
     assert "se engrosan por un solo lado" in sec
@@ -199,7 +199,7 @@ def test_nogo_on_flagged_residual_and_report_shows_residuals():
     go, rows = G.decide(vg_ok(), vf_ok(), plan)
     assert not go
     assert [r["name"] for r in rows if r["decides"] and not r["ok"]] == ["3:0–2:0 (press) residuo del plan"]
-    md = G.render_report(go, rows, vg_ok(), vf_ok(), plan, "nota")
+    md = G.render_report(rows, vg_ok(), vf_ok(), plan, "nota")
     assert "-0.0310 (marcado)" in md and "-0.0004" in md
     plan2 = plan_ok()
     plan2["joints"].pop(0)  # verified joint missing from the plan
@@ -296,3 +296,141 @@ def test_main_stale_report_is_nogo_and_named(tmp_path, monkeypatch, capsys):
     assert G.main([str(job)]) == 1
     assert not (tmp_path / "out/t/T.3mf").exists()
     assert "verify_fit.json" in capsys.readouterr().out
+
+
+# --- declared exceptions, print tests and the report's first screen
+import datetime  # noqa: E402
+
+
+def exc(**kw):
+    e = {"group": "zona fina", "check": "7:0 cobertura de extrusión", "measured": 0.836,
+         "accepted_by": "propietario", "date": datetime.date(2026, 12, 6), "reason": "puntas del clip"}
+    e.update(kw)
+    return e
+
+
+def vf_thin(cov=0.8363):
+    vf = vf_ok()
+    vf["thin"]["7:0"]["coverage"] = cov
+    return vf
+
+
+def test_exception_on_matching_red_row_gives_accepted_nogo():
+    go, rows = G.decide(vg_ok(), vf_thin(), plan_ok())
+    unused = G.apply_exceptions(rows, [exc()])
+    assert not go and unused == []
+    assert G.verdict(rows) == "NO-GO aceptado"
+    assert [r["name"] for r in rows if r.get("exception")] == ["7:0 cobertura de extrusión"]
+
+
+def test_exception_does_not_cover_a_different_measurement():
+    _, rows = G.decide(vg_ok(), vf_thin(0.80), plan_ok())
+    unused = G.apply_exceptions(rows, [exc()])
+    assert G.verdict(rows) == "NO-GO"
+    assert len(unused) == 1 and "0.836" in unused[0]["why"] and "0.800" in unused[0]["why"]
+
+
+def test_exception_does_not_cover_other_red_rows():
+    vf = vf_thin()
+    vf["joints"][0]["p25"] = 0.5
+    _, rows = G.decide(vg_ok(), vf, plan_ok())
+    G.apply_exceptions(rows, [exc()])
+    assert G.verdict(rows) == "NO-GO"
+
+
+def test_exception_for_a_passing_or_absent_row_is_reported_unused():
+    _, rows = G.decide(vg_ok(), vf_ok(), plan_ok())
+    unused = G.apply_exceptions(rows, [exc(), exc(check="no existe")])
+    assert G.verdict(rows) == "GO"
+    assert ["pasa" in unused[0]["why"], "no existe" in unused[1]["why"]] == [True, True]
+
+
+@pytest.mark.parametrize("bad", [
+    {"exceptions": [{"group": "zona fina", "check": "x"}]},                       # missing fields
+    {"exceptions": [exc(group="frescura")]},                                     # stale inputs cannot be accepted
+    {"exceptions": [exc(group="grupo")]},
+    {"print_tests": [{"date": "2026-12-08", "result": "bien"}]},                  # result not valid / invalid
+    {"print_tests": [{"result": "valid"}]},
+])
+def test_parse_acceptance_rejects_malformed(bad):
+    with pytest.raises(ValueError):
+        G.parse_acceptance(bad)
+
+
+def _job_with(job, extra):
+    job.write_text(job.read_text() + extra)
+
+
+EXC_TOML = ('\n[[exceptions]]\ngroup = "zona fina"\ncheck = "7:0 cobertura de extrusión"\nmeasured = 0.836\n'
+            'accepted_by = "propietario"\ndate = 2026-12-06\nreason = "puntas del clip"\n')
+
+
+def test_main_accepted_exception_publishes_and_header_says_so(tmp_path, monkeypatch, capsys):
+    job, b = _setup(tmp_path, monkeypatch)
+    (b / "verify_fit.json").write_text(json.dumps(vf_thin()))
+    _job_with(job, EXC_TOML)
+    assert G.main([str(job)]) == 0
+    dp = tmp_path / "out/t/T.3mf"
+    assert dp.read_text() == "PK fake"
+    head = "\n".join((tmp_path / "out/t/report.md").read_text().splitlines()[:12])
+    assert "NO-GO aceptado" in head and "propietario" in head and "2026-12-06" in head
+    assert G._sha256(dp) in head
+    assert capsys.readouterr().out.strip().endswith("NO-GO ACEPTADO")
+
+
+def test_main_exception_with_other_red_row_stays_nogo(tmp_path, monkeypatch):
+    job, b = _setup(tmp_path, monkeypatch)
+    vf = vf_thin()
+    vf["joints"][0]["p25"] = 0.5
+    (b / "verify_fit.json").write_text(json.dumps(vf))
+    _job_with(job, EXC_TOML)
+    assert G.main([str(job)]) == 1
+    assert not (tmp_path / "out/t/T.3mf").exists()
+
+
+def test_main_malformed_exception_exits_2_and_publishes_nothing(tmp_path, monkeypatch, capsys):
+    job, b = _setup(tmp_path, monkeypatch)
+    _job_with(job, '\n[[exceptions]]\ngroup = "zona fina"\n')
+    assert G.main([str(job)]) == 2
+    assert not (tmp_path / "out/t/T.3mf").exists() and not (tmp_path / "out/t/report.md").exists()
+    assert "exceptions" in capsys.readouterr().err
+
+
+def test_print_test_in_header_states_whether_it_is_the_current_file(tmp_path, monkeypatch):
+    job, b = _setup(tmp_path, monkeypatch)
+    import hashlib
+    sha = hashlib.sha256(b"PK fake").hexdigest()
+    _job_with(job, f'\n[[print_tests]]\ndate = 2026-12-08\nresult = "valid"\nsha256 = "{sha}"\nnote = "monta bien"\n'
+                   '\n[[print_tests]]\ndate = 2026-12-07\nresult = "invalid"\nsha256 = "00"\n'
+                   '\n[[print_tests]]\ndate = 2026-12-05\nresult = "valid"\n')
+    assert G.main([str(job)]) == 0
+    rep = (tmp_path / "out/t/report.md").read_text()
+    head = "\n".join(rep.splitlines()[:12])
+    assert "Impresión real" in head and "2026-12-08" in head and "válida" in head
+    assert "es el entregable actual" in rep and "no es el entregable actual" in rep and "sin huella" in rep
+    assert "monta bien" in rep
+
+
+def test_report_first_screen_then_annex():
+    go, rows = G.decide(vg_ok(), vf_thin(), plan_ok())
+    G.apply_exceptions(rows, [exc()])
+    md = G.render_report(rows, vg_ok(), vf_thin(), plan_ok(), "nota")
+    main_part, annex = md.split("## Anexo")
+    assert "## Filas en rojo" in main_part and "puntas del clip" in main_part
+    assert "## Juntas APROXIMADAS y SIN VERIFICAR" in main_part
+    assert "## Todas las comprobaciones" in annex and "## Todas las comprobaciones" not in main_part
+    assert len(main_part.splitlines()) < 60
+
+
+def test_report_without_print_test_says_none():
+    go, rows = G.decide(vg_ok(), vf_ok(), plan_ok())
+    head = "\n".join(G.render_report(rows, vg_ok(), vf_ok(), plan_ok(), "nota").splitlines()[:12])
+    assert "Impresión real" in head and "ninguna registrada" in head
+
+
+def test_repeated_slicer_warnings_are_grouped():
+    vg = vg_ok()
+    vg["warnings"] = [{"text": "tree support default", "critical": False}] * 7 + [{"text": "otro", "critical": False}]
+    go, rows = G.decide(vg, vf_ok(), plan_ok())
+    md = G.render_report(rows, vg, vf_ok(), plan_ok(), "nota")
+    assert md.count("tree support default") == 1 and "(×7)" in md and "otro" in md

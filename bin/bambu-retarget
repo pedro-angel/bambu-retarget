@@ -18,7 +18,8 @@ usage: bambu-retarget <command> [args]
   slice <job.toml>       retarget, then slice         -> build/<name>/slice/
   verify-gcode <job.toml>  checks on the sliced output (exit 1 = NO-GO)
   verify-fit <job.toml>    fit checks on the output meshes (exit 1 = NO-GO)
-  gate <job.toml>        GO / NO-GO, report, deliverable on GO (exit 1 = NO-GO)
+  gate <job.toml>        GO / NO-GO, report; deliverable on GO or when every red row has a declared
+                         [[exceptions]] entry in the job (exit 1 = NO-GO)
   all <job.toml>         fit -> slice -> verify-gcode -> verify-fit -> gate
   root                   print the plugin directory
 USAGE
