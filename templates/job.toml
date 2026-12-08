@@ -1,1 +1,16 @@
 # Example job (the first figure processed). Edit name, source, [output], [filaments], [expect].
+
+# Owner decisions, read by the gate. Add them only when the owner states them.
+# [[exceptions]]                 # a red row the owner accepted; the threshold does not change
+# group = "zona fina"            # "grupo" and "comprobación" of the row in the report
+# check = "12:3 cobertura de extrusión"
+# measured = 0.836               # the accepted value; another measurement is not covered
+# accepted_by = "propietario"
+# date = 2026-12-06
+# reason = "..."
+#
+# [[print_tests]]                # a real print of the deliverable
+# date = 2026-12-08
+# result = "valid"               # or "invalid"
+# sha256 = "..."                 # optional: SHA-256 of the file that was printed
+# note = "..."                   # optional

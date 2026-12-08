@@ -20,9 +20,32 @@ default) and:
   ``build/<name>/gate_deliverable.json``;
 * on NO-GO, deletes a deliverable at that path whose SHA-256 matches that record
   (an earlier output of this tool) and says so in the report; a file there that
-  this tool did not write is left alone and named in the report.
+  this tool did not write is left alone and named in the report;
+* on "NO-GO aceptado" (every red deciding row is covered by an exception
+  declared in the job), copies the deliverable as on GO.
 
-Exit 0 = GO, 1 = NO-GO (including missing or stale inputs, named in the report).
+Owner decisions are data in the job file; no threshold changes::
+
+    [[exceptions]]                 # one per accepted red row
+    group = "zona fina"            # the row's "grupo" and "comprobación" in the report
+    check = "12:3 cobertura de extrusión"
+    measured = 0.836               # the accepted value; another measurement is not covered
+    accepted_by = "propietario"
+    date = 2026-12-06
+    reason = "..."
+
+    [[print_tests]]                # real prints of the deliverable
+    date = 2026-12-08
+    result = "valid"               # or "invalid"
+    sha256 = "..."                 # optional: the file that was printed
+    note = "..."                   # optional
+
+Rows of the groups ``frescura`` and ``grupo`` (stale or missing inputs) cannot
+be accepted. The report opens with the verdict, the deliverable, the latest
+print test and the red rows; the measurement tables follow in an annex.
+
+Exit 0 = GO or NO-GO aceptado, 1 = NO-GO (including missing or stale inputs,
+named in the report), 2 = malformed job (nothing written).
 
 Thresholds: the bands below (joint, lip, undercut, height, coverage, re-seat) are
 this tool's; ``verify_fit.py`` imports them only to print bounds. Displacement
@@ -34,6 +57,7 @@ the target height and the residual flag come from the fit policy in the plan.
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import os
@@ -278,6 +302,77 @@ def decide(vg: dict, vf: dict, plan: dict, fresh: list[dict] | None = None) -> t
     return all(r["ok"] for r in rows if r["decides"]), rows
 
 
+# ---------------------------------------------------------------- owner decisions
+
+ACCEPT_FIELDS = ("group", "check", "measured", "accepted_by", "date", "reason")
+NOT_ACCEPTABLE = ("frescura", "grupo")   # stale or missing inputs: the other measurements cannot be trusted
+PRINT_RESULTS = {"valid": "válida", "invalid": "no válida"}
+
+
+def parse_acceptance(job: dict) -> tuple[list[dict], list[dict]]:
+    """``[[exceptions]]`` and ``[[print_tests]]`` of a job; ValueError on a malformed entry."""
+    excs, prints = list(job.get("exceptions", [])), list(job.get("print_tests", []))
+    for i, e in enumerate(excs, 1):
+        miss = [f for f in ACCEPT_FIELDS if f not in e]
+        if miss:
+            raise ValueError(f"[[exceptions]] #{i}: missing {', '.join(miss)}")
+        if e["group"] in NOT_ACCEPTABLE:
+            raise ValueError(f"[[exceptions]] #{i}: rows of group '{e['group']}' (missing or stale inputs) "
+                             "cannot be accepted")
+    for i, pt in enumerate(prints, 1):
+        if "date" not in pt:
+            raise ValueError(f"[[print_tests]] #{i}: missing date")
+        if pt.get("result") not in PRINT_RESULTS:
+            raise ValueError(f"[[print_tests]] #{i}: result must be one of {', '.join(PRINT_RESULTS)}")
+    return excs, prints
+
+
+def _same_measure(a, b) -> bool:
+    def num(x):
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+    if num(a) and num(b):
+        return _n(float(a)) == _n(float(b))   # equal as the report prints them (3 decimals)
+    return a == b
+
+
+def apply_exceptions(rows: list[dict], exceptions: list[dict]) -> list[dict]:
+    """Attach each exception to the red deciding row it names (same group, name
+    and measured value) as ``row["exception"]``. ``ok`` is never changed.
+    Returns the exceptions that attached to nothing, each with a ``why``."""
+    unused = []
+    for e in exceptions:
+        hits = [r for r in rows if r["group"] == e["group"] and r["name"] == e["check"]]
+        red = [r for r in hits if r["decides"] and not r["ok"]]
+        match = [r for r in red if _same_measure(r["measured"], e["measured"])]
+        for r in match:
+            r["exception"] = e
+        if match:
+            continue
+        if not hits:
+            why = "no existe ninguna fila con ese grupo y comprobación"
+        elif not red:
+            why = "la fila pasa o no decide: la excepción ya no hace falta"
+        else:
+            why = f"medido distinto: aceptado {_n(e['measured'])}, actual {_n(red[0]['measured'])}"
+        unused.append({**e, "why": why})
+    return unused
+
+
+def verdict(rows: list[dict]) -> str:
+    red = [r for r in rows if r["decides"] and not r["ok"]]
+    if not red:
+        return "GO"
+    return "NO-GO aceptado" if all(r.get("exception") for r in red) else "NO-GO"
+
+
+def _print_status(pt: dict, deliverable_sha: str | None) -> str:
+    if not pt.get("sha256"):
+        return "sin huella: no consta qué fichero se imprimió"
+    if deliverable_sha is None:
+        return "no hay entregable con el que comparar la huella"
+    return "es el entregable actual" if pt["sha256"] == deliverable_sha else "no es el entregable actual"
+
+
 # ---------------------------------------------------------------- report
 
 
@@ -294,26 +389,65 @@ def _n(x, nd=3):
 STATUS_ES = {"verified": "VERIFICADA", "approx": "APROXIMADA", "unverified": "SIN VERIFICAR"}
 
 
-def render_report(go: bool, rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_note: str) -> str:
-    L = [f"# Informe de verificación — {vf.get('name', '')}\n", f"Resultado: **{'GO' if go else 'NO-GO'}**.\n",
-         deliverable_note + "\n"]
-    failed = [r for r in rows if r["decides"] and not r["ok"]]
+def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_note: str,
+                  unused=(), prints=(), deliverable_sha: str | None = None) -> str:
+    """First screen: verdict, deliverable, latest print test, red rows, joints
+    that do not decide, print summary. Measurement tables go to the annex."""
+    S: dict[str, list[str]] = {}
+    dec = [r for r in rows if r["decides"]]
+    failed = [r for r in dec if not r["ok"]]
+    if not failed:
+        res = f"Las {len(dec)} comprobaciones decisorias pasan."
+    else:
+        acc = [r["exception"] for r in failed if r.get("exception")]
+        who = sorted({f"{e['accepted_by']} el {e['date']}" for e in acc})
+        res = (f"{len(failed)} de {len(dec)} comprobaciones decisorias en rojo; con excepción declarada: {len(acc)}"
+               + (f" (aceptada por {', '.join(who)})" if who else "") + ".")
+    prints = sorted(prints, key=lambda pt: str(pt["date"]), reverse=True)
+    if prints:
+        pt = prints[0]
+        pline = f"{pt['date']}, {PRINT_RESULTS[pt['result']]}; {_print_status(pt, deliverable_sha)}."
+    else:
+        pline = "ninguna registrada."
+    nd = collections.Counter(j["status"] for j in vf.get("joints", []) if j["status"] != "verified")
+    L = S["head"] = [f"# Informe de verificación — {vf.get('name', '')}\n",
+                     f"- Resultado: **{verdict(rows)}**. {res}",
+                     f"- Entregable: {deliverable_note}",
+                     f"- Impresión real: {pline}",
+                     f"- Juntas que no deciden: {nd.get('approx', 0)} APROXIMADAS y {nd.get('unverified', 0)} "
+                     "SIN VERIFICAR.", ""]
     if failed:
-        L.append("## Comprobaciones que fallan\n")
-        L.append("| grupo | comprobación | medido | esperado | nota |\n|---|---|---|---|---|")
+        L.append("## Filas en rojo\n")
+        L.append("| grupo | comprobación | medido | esperado | nota | excepción |\n|---|---|---|---|---|---|")
         for r in failed:
-            L.append(f"| {r['group']} | {r['name']} | {_n(r['measured'])} | {r['expected']} | {r.get('note', '')} |")
+            e = r.get("exception")
+            es = f"aceptada por {e['accepted_by']} el {e['date']}: {e['reason']}" if e else "no"
+            L.append(f"| {r['group']} | {r['name']} | {_n(r['measured'])} | {r['expected']} | {r.get('note', '')} | "
+                     f"{es} |")
+        L.append("")
+    if unused:
+        L.append("## Excepciones declaradas que no se aplican\n")
+        L.append("| grupo | comprobación | medido aceptado | motivo |\n|---|---|---|---|")
+        for e in unused:
+            L.append(f"| {e['group']} | {e['check']} | {_n(e['measured'])} | {e['why']} |")
+        L.append("")
+    if prints:
+        L.append("## Impresiones reales\n")
+        L.append("| fecha | resultado | fichero impreso | nota |\n|---|---|---|---|")
+        for pt in prints:
+            L.append(f"| {pt['date']} | {PRINT_RESULTS[pt['result']]} | {_print_status(pt, deliverable_sha)} | "
+                     f"{pt.get('note', '')} |")
         L.append("")
 
     sc = vf.get("scale") or {}
     h = vf.get("height") or {}
-    L.append("## Escala y altura\n")
+    L = S["escala"] = ["## Escala y altura\n"]
     L.append(f"Factor de escala escrito en el 3MF: {_n(sc.get('written'), 6)} (plan de ajuste: {_n(plan.get('scale'), 6)}). "
              f"Altura montada medida sobre las mallas del 3MF de salida: {_n(h.get('measured'))} mm "
              f"(objetivo {_n(plan.get('target_height_mm'), 1)} ± {HEIGHT_TOL} mm; piezas con pose fiable).\n")
 
     pj = {(j["a"], j["b"]): j for j in plan.get("joints", [])}
-    L.append("## Juntas\n")
+    L = S["juntas"] = ["## Juntas\n"]
     L.append("Holgura p25 medida en mm finales sobre las mallas del 3MF de salida, en la pose montada. "
              f"Banda admitida: objetivo − {JOINT_LO} … objetivo + {JOINT_HI}. El residuo es el del plan de ajuste "
              "(δ_A + δ_B − lo necesario); un residuo marcado es NO-GO. Solo las juntas VERIFICADAS deciden.\n")
@@ -332,7 +466,7 @@ def render_report(go: bool, rows: list[dict], vg: dict, vf: dict, plan: dict, de
                  f"{rs} | {ok} |")
     L.append("")
 
-    L.append("## Ojos y rótulas\n")
+    L = S["ojos"] = ["## Ojos y rótulas\n"]
     L.append("| junta | magnitud | medido | objetivo | banda |\n|---|---|---|---|---|")
     for e in vf.get("eyes", []):
         for label, key, tkey, bounds in (("labio (mediana por sectores)", "lip", "lip_target", lip_bounds),
@@ -345,7 +479,7 @@ def render_report(go: bool, rows: list[dict], vg: dict, vf: dict, plan: dict, de
         L.append(f"| {s['joint']} | socavado de la rótula | {_n(s.get('undercut'))} | ≥ {UNDERCUT_MIN} | — |")
     L.append("")
 
-    L.append("## Cambio de malla por pieza\n")
+    L = S["malla"] = ["## Cambio de malla por pieza\n"]
     L.append("δ = retracción de la pieza (mm). Las piezas demasiado finas para retraerse (los puños) no se "
              "retraen: se engrosan por un solo lado hasta `thin_thicken_to`, con un desplazamiento máximo de "
              "`thin_thicken_max`. El desplazamiento se mide comparando el 3MF de salida con el de origen; el límite "
@@ -361,7 +495,7 @@ def render_report(go: bool, rows: list[dict], vg: dict, vf: dict, plan: dict, de
                  f"{_n(m.get('file_max_disp'), 4)} | {lim} |")
     L.append("")
 
-    L.append("## Zonas finas: cobertura de extrusión\n")
+    L = S["fina"] = ["## Zonas finas: cobertura de extrusión\n"]
     L.append("Cobertura: fracción de los puntos que el escalado dejó finos (espesor < 0,42 mm en la geometría "
              "solo escalada, antes del ajuste) que tienen una extrusión de modelo de la misma pieza a menos de "
              "0,3 mm en XY en su capa. La población es fija: no cambia al engrosar, así que mide si las zonas "
@@ -376,7 +510,7 @@ def render_report(go: bool, rows: list[dict], vg: dict, vf: dict, plan: dict, de
                  f"{'sí' if t.get('pinned_thin') else 'no'} |")
     L.append("")
 
-    L.append("## Impresión\n")
+    L = S["impresion"] = ["## Impresión\n"]
     order = vg.get("order", [])
     if order:
         L.append("Orden de impresión (por objeto, el más alto al final):\n")
@@ -398,15 +532,15 @@ def render_report(go: bool, rows: list[dict], vg: dict, vf: dict, plan: dict, de
         L.append(f"| total | | {sum(vg['grams'].values()):.2f} |")
     L.append("")
 
-    L.append("## Avisos del laminador\n")
+    L = S["avisos"] = ["## Avisos del laminador\n"]
     ws = vg.get("warnings", [])
     if not ws:
         L.append("Ninguno.\n")
-    for w in ws:
-        L.append(f"- [{'crítico' if w.get('critical') else 'no crítico'}] {w['text']}")
+    for (crit, text), n in collections.Counter((bool(w.get("critical")), w["text"]) for w in ws).items():
+        L.append(f"- [{'crítico' if crit else 'no crítico'}] {text}" + (f" (×{n})" if n > 1 else ""))
     L.append("")
 
-    L.append("## Juntas APROXIMADAS y SIN VERIFICAR\n")
+    L = S["otras"] = ["## Juntas APROXIMADAS y SIN VERIFICAR\n"]
     other = [j for j in vf.get("joints", []) if j["status"] != "verified"]
     if not other:
         L.append("Ninguna.\n")
@@ -425,7 +559,7 @@ def render_report(go: bool, rows: list[dict], vg: dict, vf: dict, plan: dict, de
                      f"{STATUS_ES.get(j['status'], j['status'])} | {j.get('note', '')} |")
     L.append("")
 
-    L.append("## Todas las comprobaciones\n")
+    L = S["todas"] = ["## Todas las comprobaciones\n"]
     L.append("| grupo | comprobación | medido | esperado | ¿pasa? | decide |\n|---|---|---|---|---|---|")
     for r in rows:
         m = r["measured"]
@@ -438,7 +572,9 @@ def render_report(go: bool, rows: list[dict], vg: dict, vf: dict, plan: dict, de
         L.append(f"| {r['group']} | {r['name']} | {ms.replace('|', '/')} | {es.replace('|', '/')} | "
                  f"{'sí' if r['ok'] else 'NO'} | {'sí' if r['decides'] else 'no'} |")
     L.append("")
-    return "\n".join(L)
+    annex = ["## Anexo: mediciones\n", "Tablas completas de las que sale el resultado de arriba.\n"]
+    order = ("head", "otras", "impresion"), ("escala", "juntas", "ojos", "malla", "fina", "avisos", "todas")
+    return "\n".join([x for k in order[0] for x in S[k]] + annex + [x for k in order[1] for x in S[k]])
 
 
 # ---------------------------------------------------------------- deliverable
@@ -452,17 +588,19 @@ def _sha256(p: Path) -> str:
     return h.hexdigest()
 
 
-def publish(go: bool, sliced: Path, dp: Path, record: Path) -> str:
-    """Copy on GO (temp name + rename), remove this tool's earlier copy on NO-GO.
-    Returns the sentence for the report."""
-    if go:
+def publish(v: str, sliced: Path, dp: Path, record: Path) -> str:
+    """Copy on GO and on "NO-GO aceptado" (temp name + rename), remove this
+    tool's earlier copy on NO-GO. ``v`` is ``verdict()``. Returns the sentence
+    for the report."""
+    if v != "NO-GO":
         dp.parent.mkdir(parents=True, exist_ok=True)
         tmp = dp.with_name(dp.name + ".tmp")
         shutil.copyfile(sliced, tmp)
         os.replace(tmp, dp)
         record.write_text(json.dumps({"path": str(dp), "sha256": _sha256(dp)}, indent=1))
-        return f"El proyecto laminado se ha copiado a `{dp}`. Se abre en BambuStudio y se envía a la A1."
-    msg = "No se ha copiado ningún proyecto laminado: hay comprobaciones que no pasan (lista abajo)."
+        how = "" if v == "GO" else " bajo las excepciones declaradas en el job"
+        return f"El proyecto laminado se ha copiado a `{dp}`{how}. Se abre en BambuStudio y se envía a la A1."
+    msg = "No se ha copiado ningún proyecto laminado: hay filas en rojo sin excepción declarada (lista abajo)."
     if dp.exists():
         rec = json.loads(record.read_text()) if record.is_file() else {}
         if rec.get("path") == str(dp) and rec.get("sha256") == _sha256(dp):
@@ -500,22 +638,36 @@ def main(argv=None) -> int:
     if not deliverable:
         print(f"gate: {a.job} has no [output] deliverable", file=sys.stderr)
         return 2
+    try:
+        exceptions, prints = parse_acceptance(job)
+    except ValueError as e:
+        print(f"gate: {a.job}: {e}", file=sys.stderr)
+        return 2
     mt = {n: (build / n).stat().st_mtime if (build / n).is_file() else None for n in CHAIN + REPORTS}
     fresh = freshness_rows(mt)
     vg, vf, plan = _load(build / "verify_gcode.json"), _load(build / "verify_fit.json"), _load(build / "fit_plan.json")
-    go, rows = decide(vg, vf, plan, fresh)
-    note = publish(go, build / "slice" / "sliced.3mf", Path(deliverable), build / "gate_deliverable.json")
+    _, rows = decide(vg, vf, plan, fresh)
+    unused = apply_exceptions(rows, exceptions)
+    v = verdict(rows)
+    dp = Path(deliverable)
+    note = publish(v, build / "slice" / "sliced.3mf", dp, build / "gate_deliverable.json")
+    sha = _sha256(dp) if dp.is_file() else None
+    if sha:
+        note += f" SHA-256 del fichero presente: `{sha}`."
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(render_report(go, rows, vg, vf, plan, note))
+    report_path.write_text(render_report(rows, vg, vf, plan, note, unused, prints, sha))
     for r in rows:
         if r["decides"] and not r["ok"]:
-            print(f"FAIL {r['group']:9} {r['name']}: measured {json.dumps(r['measured'], ensure_ascii=False)} "
+            print(f"{'ACCEPTED' if r.get('exception') else 'FAIL'} {r['group']:9} {r['name']}: "
+                  f"measured {json.dumps(r['measured'], ensure_ascii=False)} "
                   f"expected {r['expected']}" + (f" ({r['note']})" if r.get("note") else ""))
+    for e in unused:
+        print(f"UNUSED exception {e['group']} {e['check']}: {e['why']}")
     print(f"{sum(r['ok'] for r in rows if r['decides'])}/{sum(r['decides'] for r in rows)} deciding checks pass; "
           f"report {report_path}")
     print(note)
-    print("GO" if go else "NO-GO")
-    return 0 if go else 1
+    print(v.upper())
+    return 1 if v == "NO-GO" else 0
 
 
 if __name__ == "__main__":

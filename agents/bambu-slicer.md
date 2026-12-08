@@ -50,3 +50,4 @@ Lead with GO / NO-GO. Table of gate checks (name, measured, expected, ok), then 
 
 - Never delete files you did not create; never commit unless asked.
 - Report failures verbatim (tool output, `log.txt` tail). Never loosen an `[expect]` value or a gate to pass.
+- Owner decisions are data in `job.toml`, read by the gate (format: docstring of `${CLAUDE_PLUGIN_ROOT}/tools/gate.py`). `[[exceptions]]` records a red row the owner accepted, with the accepted measurement; the verdict becomes "NO-GO aceptado" and the gate copies the deliverable. `[[print_tests]]` records the result of a real print. Add either only after the owner states the decision or the result in the conversation; never add an exception to obtain a pass.
