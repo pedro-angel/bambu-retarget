@@ -30,8 +30,12 @@ What is counted:
 * Print order: first appearance of each label. It is pinned by the build item
   order written by retarget_3mf.py (see that tool's docstring); the check
   compares it with retarget.json's order.
-* Rod rule (the design's stricter form): every object but the last is at most
-  ``extruder_clearance_height_to_rod`` (from the G-code config block).
+* Height limit of every object but the last: the limit the slicer's by-object
+  rule gives it for the placement written by retarget_3mf.py
+  (``retarget.json`` rule.vertical: ``extruder_clearance_height_to_rod`` when a
+  later object lies in its Y band, the gantry passing over it, else
+  ``extruder_clearance_height_to_lid``). An object with no recorded limit gets
+  ``extruder_clearance_height_to_rod`` from the G-code config block.
 * Filament colours: the sliced project's ``filament_colour`` equals the job's
   ``[filaments] colours`` and the SOURCE 3MF's ``filament_colour``.
 * Reload: the sliced and the retargeted 3MF are loaded by the CLI and re-exported
@@ -139,7 +143,8 @@ def _chk(name, ok, measured, expected):
 
 def checks_from(a: dict, ctx: dict) -> list[dict]:
     """ctx: printer_model, layer_height, filaments (expected ids), label_to_object,
-    expected_order (object ids), predicted_max_height, start_marker (optional),
+    expected_order (object ids), height_limits ({object id: mm}, optional),
+    predicted_max_height, start_marker (optional),
     plate (w, h) fallback."""
     cfg, out = a["config"], []
     out.append(_chk("printer_model", cfg.get("printer_model") == ctx["printer_model"],
@@ -169,8 +174,10 @@ def checks_from(a: dict, ctx: dict) -> list[dict]:
     tallest_last = bool(heights) and heights[-1] >= max(heights)
     out.append(_chk("tallest_last", tallest_last, [round(h, 3) for h in heights], "last is the maximum"))
     rod = float(cfg.get("extruder_clearance_height_to_rod", "nan"))
-    early = [round(h, 3) for h in heights[:-1]]
-    out.append(_chk("earlier_objects_below_rod", all(h <= rod + 1e-9 for h in heights[:-1]), early, f"<= {rod}"))
+    hl = ctx.get("height_limits", {})
+    early = [{"object": o, "height": round(h, 3), "limit": float(hl.get(o, rod))} for o, h in zip(order[:-1], heights[:-1])]
+    out.append(_chk("earlier_objects_below_height_limit", all(e["height"] <= e["limit"] + 1e-9 for e in early), early,
+                    "height <= limit (rod height if a later object is in its Y band, else lid height)"))
     mz = float(a["header"].get("max_z_height", "nan"))
     pred = ctx["predicted_max_height"]
     out.append(_chk("max_z_matches_tallest", abs(mz - pred) <= ctx["layer_height"] + 1e-6,
@@ -266,6 +273,7 @@ def verify(job: Job, reload: bool = True) -> dict:
     ctx = {"printer_model": job.expect.get("printer_model"), "layer_height": float(job.expect["layer_height"]),
            "filaments": job.expect.get("filaments") or sorted({o["filament"] for o in rt["objects"]}),
            "label_to_object": l2o, "expected_order": rt["order"],
+           "height_limits": {v["id"]: v["limit"] for v in rt["rule"]["vertical"]},
            "predicted_max_height": max(o["height"] for o in rt["objects"]),
            "start_marker": start_marker, "gcode_text_head": head, "plate": rt["plate"]["size"]}
     checks = checks_from(a, ctx)

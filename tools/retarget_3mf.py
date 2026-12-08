@@ -31,6 +31,9 @@ e. One plate: all ``model_instance`` entries go to the first plate, which gets
 f. Placement on the plate perimeter (mid-points of the four sides, ``plate.margin``
    from the edge), choosing the side assignment that passes the A1 rule below with
    the largest minimum hull distance; build items are written in print order.
+   ``plate.placement = "compact"`` then moves the objects towards the plate centre
+   as far as the rule passes with the same height limits and ``plate.compact_extra``
+   (default 10 mm) of hull distance above the required one.
 g. ``<assemble>`` is deleted (the stored assembly view is incoherent in the case
    that motivated this tool, and scaling it would not fix it).
 h. Auxiliaries, designer metadata, rels and content types are copied untouched.
@@ -64,8 +67,9 @@ src/libslic3r/GCode.cpp ``sort_object_instances_by_model_order``):
   ``PrintObject::max_z()`` = top of the model parts' instance bbox
   (Model.cpp ``instance_bounding_box`` skips modifiers), so a modifier reaching
   higher than the printable parts does not count.
-* The design adds a stricter rule (every object but the last <= height_to_rod);
-  both margins are reported, only the slicer's rule decides here.
+* The first design added a stricter rule (every object but the last <=
+  height_to_rod); its margin is still reported (``design_rule_margin``). The
+  slicer's rule decides here and in verify_gcode.py.
 """
 
 from __future__ import annotations
@@ -353,7 +357,12 @@ def rule_check(objs: list[dict], mach: dict, proc: dict) -> dict:
             "ok": all(p["ok"] for p in pairs) and all(v["ok"] for v in vert)}
 
 
-def place(objs: list[dict], plate_w: float, plate_h: float, margin: float, mach: dict, proc: dict) -> dict:
+def place(objs: list[dict], plate_w: float, plate_h: float, margin: float, mach: dict, proc: dict,
+          compact_extra: float | None = None) -> dict:
+    """Perimeter layout that passes the by-object rule. With ``compact_extra`` (mm) the
+    objects are then moved towards the plate centre, all by the same fraction of their
+    way, as far as the rule still passes with the same height limit per object and every
+    hull distance at least ``compact_extra`` above the required one."""
     sides = ["front", "back", "left", "right"]
     if len(objs) > 4:
         raise JobError(f"perimeter placement supports at most 4 objects, job has {len(objs)}")
@@ -394,6 +403,29 @@ def place(objs: list[dict], plate_w: float, plate_h: float, margin: float, mach:
         why += [f"object {v['id']} height {v['height']} > limit {v['limit']} ({v['why']})"
                 for v in rc["vertical"] if not v["ok"]]
         raise JobError("no perimeter layout passes the by-object rule: " + "; ".join(why))
+    if compact_extra is not None:
+        limits = [v["limit"] for v in rc["vertical"]]
+        centre = np.array([plate_w / 2, plate_h / 2])
+        outer = {o["id"]: o["txy"].copy() for o in objs}
+        inner = {o["id"]: centre - (o["hull"].min(0) + o["hull"].max(0)) / 2 for o in objs}
+
+        def at(f):
+            for o in objs:
+                o["txy"] = inner[o["id"]] + f * (outer[o["id"]] - inner[o["id"]])
+                o["hull_placed"] = o["hull"] + o["txy"]
+            r = rule_check(objs, mach, proc)
+            good = (r["ok"] and [v["limit"] for v in r["vertical"]] == limits
+                    and all(p["margin"] >= compact_extra for p in r["pairs"]))
+            return good, r
+
+        lo, hi = 0.0, 1.0  # hi = the perimeter layout, which passes the rule
+        if at(1.0)[0]:     # else the perimeter layout itself has less than compact_extra: keep it
+            for _ in range(40):
+                mid = (lo + hi) / 2
+                lo, hi = (lo, mid) if at(mid)[0] else (mid, hi)
+        _, rc = at(hi)
+        rc["inside_plate"] = True
+        rc["compact"] = {"extra": compact_extra, "fraction_of_way_to_perimeter": round(hi, 4)}
     return rc
 
 
@@ -549,8 +581,9 @@ def retarget(job: Job) -> dict:
         objs.sort(key=lambda o: ids.index(o["id"]))
 
     # (f) placement + rule
-    if job.plate.get("placement", "perimeter") != "perimeter":
-        raise JobError("only plate.placement = \"perimeter\" is implemented")
+    placement = job.plate.get("placement", "perimeter")
+    if placement not in ("perimeter", "compact"):
+        raise JobError("plate.placement must be \"perimeter\" or \"compact\"")
     W, H = [float(x) for x in job.plate.get("size", [256, 256])]
     area = mach.get("printable_area")
     if area:
@@ -559,7 +592,8 @@ def retarget(job: Job) -> dict:
         if W > pw + 1e-6 or H > ph_ + 1e-6:
             raise JobError(f"plate.size {W}x{H} exceeds the machine printable area {pw}x{ph_}")
     margin = float(job.plate.get("margin", 3.0))
-    rc = place(objs, W, H, margin, mach, proc)
+    rc = place(objs, W, H, margin, mach, proc,
+               float(job.plate.get("compact_extra", 10.0)) if placement == "compact" else None)
 
     # ---------------------------------------------------------------- write
     out = job.retargeted
