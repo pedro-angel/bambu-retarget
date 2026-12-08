@@ -30,7 +30,9 @@ e. One plate: all ``model_instance`` entries go to the first plate, which gets
    PRINT_SEQUENCE_ATTR); other plates and their images are dropped.
 f. Placement on the plate perimeter (mid-points of the four sides, ``plate.margin``
    from the edge), choosing the side assignment that passes the A1 rule below with
-   the largest minimum hull distance; build items are written in print order.
+   the largest minimum hull distance and, among equal ones, the layout with the
+   earlier objects in front (lower Y) of the later ones; build items are written
+   in print order.
    ``plate.placement = "compact"`` then moves the objects towards the plate centre
    as far as the rule passes with the same height limits and ``plate.compact_extra``
    (default 10 mm) of hull distance above the required one.
@@ -386,10 +388,15 @@ def place(objs: list[dict], plate_w: float, plate_h: float, margin: float, mach:
                 inside = False
         rc = rule_check(objs, mach, proc)
         score = min((p["hull_distance"] for p in rc["pairs"]), default=math.inf)
-        cand = (inside and rc["ok"], score)
+        # Among layouts with the same minimum distance, prefer earlier objects in front (lower Y)
+        # of later ones. The slicer's rule is symmetric in Y, but on the A1 the X beam and most of
+        # the toolhead are behind the nozzle, so a finished object is safer in front of the next.
+        yc = [(o["hull_placed"][:, 1].min() + o["hull_placed"][:, 1].max()) / 2 for o in objs]
+        front_first = sum(yc[i] <= yc[j] + 1e-6 for i, j in itertools.combinations(range(len(objs)), 2))
+        cand = (inside and rc["ok"], round(score, 2), front_first)
         if best is None or cand > best[0]:
             best = (cand, perm, {o["id"]: (o["txy"].copy(), o["side"]) for o in objs}, rc, inside)
-    (ok, _), perm, pos, rc, inside = best
+    (ok, _, _), perm, pos, rc, inside = best
     for o in objs:
         o["txy"], o["side"] = pos[o["id"]]
         o["hull_placed"] = o["hull"] + o["txy"]

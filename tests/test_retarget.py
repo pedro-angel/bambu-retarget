@@ -384,6 +384,13 @@ def test_gcode_object_taller_than_rod_before_last():
     assert failed(gcode(objects=objs), dict(ctx, height_limits={1: 256.0})) == set()
 
 
+def test_earlier_object_is_placed_in_front(tmp_path):
+    r = rt.retarget(make_job(tmp_path))
+    first, last = r["objects"]
+    assert (first["side"], last["side"]) == ("front", "back")
+    assert first["footprint_bbox"][3] < last["footprint_bbox"][1]
+
+
 def test_compact_placement_keeps_rule_and_moves_to_centre(tmp_path):
     job = make_job(tmp_path)
     far = rt.retarget(job)
