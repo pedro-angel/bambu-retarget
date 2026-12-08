@@ -56,6 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gate as G  # noqa: E402
 import inspect_3mf as I  # noqa: E402
 import meshops as MO  # noqa: E402
+from bambu_job import sliced_object_ids  # noqa: E402
 from fit_plan import load_inputs, lsq_sphere  # noqa: E402
 
 THIN_MM = 0.42           # spec: "zonas con espesor final < 0,42 mm"
@@ -415,12 +416,29 @@ def uscale(A: np.ndarray) -> float:
     return float(sv.mean())
 
 
-def keyed_parts(path: Path, part_map: dict) -> dict:
+def keyed_parts(path: Path, part_map: dict, file_object: dict | None = None) -> dict:
     """{key: inspect_3mf.Part} of a 3MF, resolved through part_map.json (key ->
-    mesh_id); a mismatch between the map and the file exits 1."""
+    mesh_id); a mismatch between the map and the file exits 1.
+
+    file_object ({source object id: object id in this file}) is given for the sliced
+    3MF, where BambuStudio has renumbered objects and meshes: the part is then the
+    same volume index of the mapped object, and its name and subtype must match."""
     objs, _ = I.load_project(str(path))
-    by_mesh = {p.part_id: p for o in objs for p in o.parts}
     out = {}
+    if file_object is not None:
+        by_key = {p.key: p for o in objs for p in o.parts}
+        for k, pm in part_map.items():
+            oid, idx = k.split(":")
+            if int(oid) not in file_object:
+                die(f"{path}: no build item for object {oid} of part {k}")
+            p = by_key.get(f"{file_object[int(oid)]}:{idx}")
+            if p is None:
+                die(f"{path}: part {k} (object {file_object[int(oid)]} in this file, volume {idx}) not found")
+            if (p.name, p.subtype) != (pm["name"], pm["subtype"]):
+                die(f"{path}: part {k} is '{p.name}' ({p.subtype}), part_map says '{pm['name']}' ({pm['subtype']})")
+            out[k] = p
+        return out
+    by_mesh = {p.part_id: p for o in objs for p in o.parts}
     for k, pm in part_map.items():
         p = by_mesh.get(pm["mesh_id"])
         if p is None:
@@ -613,7 +631,9 @@ def main(argv=None) -> int:
             reseat.append({"part": k, "name": nm(k), "min_z_source": round(z_src, 4), "min_z": round(z_rt, 4)})
 
     # ---- thin-zone extrusion coverage on the sliced job
-    sl = keyed_parts(paths["sliced"], part_map)
+    rt_order = json.loads((build / "retarget.json").read_text())["order"]
+    sl = keyed_parts(paths["sliced"], part_map,
+                     {src_id: file_id for file_id, src_id in sliced_object_ids(paths["sliced"], rt_order).items()})
     labels = gcode_labels(paths["sliced"])
     with paths["gcode"].open(errors="replace") as f:
         ext = parse_extrusions(f)

@@ -38,22 +38,26 @@ def mesh_obj(mid, paint):
             f'    <triangles>\n{ts}    </triangles>\n   </mesh>\n  </object>\n')
 
 
-def make_3mf(path: Path, paint_a="8", paint_b=None, second_part_dz=None):
-    """Object 3 (mesh 1, optional mesh 5 as a second part) and object 6 (mesh 2), one per plate."""
+def make_3mf(path: Path, paint_a="8", paint_b=None, second_part_dz=None, inline=False):
+    """Object 3 (mesh 1, optional mesh 5 as a second part) and object 6 (mesh 2), one per plate.
+
+    inline: the meshes are objects of 3D/3dmodel.model and the components carry no p:path
+    (layout written by BambuStudio for some MakerWorld projects); else 3D/Objects/object_1.model."""
     head = ('<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" '
             'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
             'xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">\n <resources>\n')
-    meshes = head + mesh_obj(1, paint_a) + mesh_obj(2, paint_b)
+    mesh_objs = mesh_obj(1, paint_a) + mesh_obj(2, paint_b)
     if second_part_dz is not None:
-        meshes += mesh_obj(5, paint_a)
-    meshes += " </resources>\n <build/>\n</model>\n"
-    comp_a = f'    <component p:path="/3D/Objects/object_1.model" objectid="1" transform="{IDENT} 0 0 5"/>\n'
+        mesh_objs += mesh_obj(5, paint_a)
+    meshes = head + mesh_objs + " </resources>\n <build/>\n</model>\n"
+    pp = "" if inline else 'p:path="/3D/Objects/object_1.model" '
+    comp_a = f'    <component {pp}objectid="1" transform="{IDENT} 0 0 5"/>\n'
     if second_part_dz is not None:
-        comp_a += f'    <component p:path="/3D/Objects/object_1.model" objectid="5" transform="{IDENT} 20 0 {5 + second_part_dz}"/>\n'
-    root = (head +
+        comp_a += f'    <component {pp}objectid="5" transform="{IDENT} 20 0 {5 + second_part_dz}"/>\n'
+    root = (head + (mesh_objs if inline else "") +
             f'  <object id="3" type="model">\n   <components>\n{comp_a}   </components>\n  </object>\n'
             '  <object id="6" type="model">\n   <components>\n'
-            f'    <component p:path="/3D/Objects/object_1.model" objectid="2" transform="{IDENT} 0 0 0"/>\n'
+            f'    <component {pp}objectid="2" transform="{IDENT} 0 0 0"/>\n'
             '   </components>\n  </object>\n </resources>\n <build>\n'
             f'  <item objectid="3" transform="{IDENT} 100 50 -5" printable="1"/>\n'
             f'  <item objectid="6" transform="{IDENT} 30 30 0" printable="1"/>\n </build>\n</model>\n')
@@ -80,7 +84,8 @@ def make_3mf(path: Path, paint_a="8", paint_b=None, second_part_dz=None):
             "extruder_clearance_height_to_rod": "34"}
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("3D/3dmodel.model", root)
-        z.writestr("3D/Objects/object_1.model", meshes)
+        if not inline:
+            z.writestr("3D/Objects/object_1.model", meshes)
         z.writestr("Metadata/model_settings.config", settings)
         z.writestr("Metadata/project_settings.config", json.dumps(proj))
         z.writestr("Metadata/plate_1.png", b"png1")
@@ -131,9 +136,14 @@ unknown_table_is_ignored = 1
     return Job(tmp / "job.toml")
 
 
+def mesh_file(z):
+    """Name of the archive member that holds the meshes."""
+    return "3D/Objects/object_1.model" if "3D/Objects/object_1.model" in z.namelist() else "3D/3dmodel.model"
+
+
 def out_files(job):
     z = zipfile.ZipFile(job.retargeted)
-    return z, z.read("Metadata/model_settings.config").decode(), z.read("3D/Objects/object_1.model").decode()
+    return z, z.read("Metadata/model_settings.config").decode(), z.read(mesh_file(z)).decode()
 
 
 def world_vertices(job, obj_id):
@@ -141,7 +151,7 @@ def world_vertices(job, obj_id):
     z = zipfile.ZipFile(job.retargeted)
     objects, items = rt.read_root(z.read("3D/3dmodel.model").decode())
     meshes = {int(m.group(1)): rt.Mesh("f", int(m.group(1)), m.group(0))
-              for m in rt.OBJ_RE.finditer(z.read("3D/Objects/object_1.model").decode())}
+              for m in rt.OBJ_RE.finditer(z.read(mesh_file(z)).decode()) if "<mesh>" in m.group(0)}
     (A, t), = [(A, t) for oid, A, t in items if oid == obj_id]
     return {p.key: (meshes[p.mesh_id].vertices @ p.A.T + p.t) @ A.T + t for p in objects[obj_id]}
 
@@ -251,6 +261,60 @@ def test_scale_from_fit_plan(tmp_path):
     job.build_dir.mkdir(parents=True)
     (job.build_dir / "fit_plan.json").write_text('{"scale": 0.43}')
     assert job.scale == 0.43
+
+
+def test_inline_meshes_paint_override_scale_and_seat(tmp_path):
+    """Meshes stored as objects of 3D/3dmodel.model, components without p:path."""
+    job = make_job(tmp_path, scale=0.5, overrides=True, inline=True, second_part_dz=0.0)
+    over = job.vertex_overrides_dir
+    over.mkdir(parents=True)
+    v = np.array(CUBE_V, dtype=float)
+    v[:, 2] += 0.123456789012345  # part 3:0 lifted; it must be re-seated on the object's lowest point
+    np.save(over / "1.npy", v)
+    r = rt.retarget(job)
+    z, settings, meshes = out_files(job)
+    assert "3D/Objects/object_1.model" not in z.namelist()
+    assert "paint_color" not in meshes
+    assert {o["id"]: o["filament"] for o in r["objects"]} == {3: 2, 6: 1}
+    assert [o["part"] for o in r["seat"]] == ["3:0"]
+    assert json.loads(job.part_map.read_text())["3:0"]["mesh_file"] == "3D/3dmodel.model"
+    for oid in (3, 6):
+        w = world_vertices(job, oid)
+        allv = np.concatenate(list(w.values()))
+        assert abs(allv[:, 2].min()) < 1e-9
+        assert abs(np.ptp(allv[:, 2]) - 5.0) < 1e-6
+        for k, pv in w.items():
+            assert abs(pv[:, 2].min()) < 1e-6, k
+    # build items in print order, both objects still component objects
+    root = z.read("3D/3dmodel.model").decode()
+    assert len(re.findall(r"<item\b", root)) == 2 and root.count("<components>") == 2
+
+
+def test_build_item_that_is_a_mesh_object_fails(tmp_path, capsys):
+    job = make_job(tmp_path, inline=True)
+    with zipfile.ZipFile(job.source) as zin:
+        data = {n: zin.read(n) for n in zin.namelist()}
+    data["3D/3dmodel.model"] = data["3D/3dmodel.model"].replace(b'<item objectid="6"', b'<item objectid="2"')
+    with zipfile.ZipFile(job.source, "w") as zout:
+        for n, d in data.items():
+            zout.writestr(n, d)
+    with pytest.raises(SystemExit) as e:
+        rt.retarget(job)
+    assert e.value.code == 1
+    assert "build item 2 is not a component object" in capsys.readouterr().err
+
+
+def test_sliced_object_ids_follow_build_order(tmp_path, capsys):
+    """BambuStudio renumbers objects on export; the build-item position identifies them."""
+    from bambu_job import sliced_object_ids
+    f = tmp_path / "sliced.3mf"
+    with zipfile.ZipFile(f, "w") as z:
+        z.writestr("3D/3dmodel.model", '<model><resources><object id="5"/><object id="12"/></resources>'
+                   '<build p:UUID="x">\n<item objectid="5" p:UUID="a" transform="1"/><item objectid="12"/></build></model>')
+    assert sliced_object_ids(f, [12, 7]) == {5: 12, 12: 7}
+    with pytest.raises(SystemExit):
+        sliced_object_ids(f, [12, 7, 3])
+    assert "build items [5, 12]" in capsys.readouterr().err
 
 
 def test_decode_paint():
