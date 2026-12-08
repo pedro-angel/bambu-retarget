@@ -54,7 +54,7 @@ from pathlib import Path
 import defusedxml.ElementTree as DET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bambu_job import Job, JobError, write_json  # noqa: E402
+from bambu_job import Job, JobError, sliced_object_ids, write_json  # noqa: E402
 
 M620 = re.compile(r"^M620 S(\d+)A\b")
 START = re.compile(r"^; start printing object, unique label id: (\d+)")
@@ -246,10 +246,13 @@ def verify(job: Job, reload: bool = True) -> dict:
     z = zipfile.ZipFile(sliced)
     ms = DET.fromstring(z.read("Metadata/model_settings.config"))
     plates = ms.findall("plate")
+    to_source = sliced_object_ids(sliced, rt["order"])  # the slicer renumbers objects on export
     l2o = {}
     for mi in ms.iter("model_instance"):
         md = {m.get("key"): m.get("value") for m in mi.findall("metadata")}
-        l2o[int(md["identify_id"])] = int(md["object_id"])
+        if int(md["object_id"]) not in to_source:
+            raise JobError(f"{sliced}: model_instance of object {md['object_id']} has no build item")
+        l2o[int(md["identify_id"])] = to_source[int(md["object_id"])]
     proj = json.loads(z.read("Metadata/project_settings.config"))
     start_marker = None
     mpath = sd / "presets" / "machine.json"

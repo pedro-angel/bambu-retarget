@@ -99,6 +99,25 @@ class Job:
         raise JobError(f"vertex_overrides must be true or false, got {v!r}")
 
 
+def sliced_object_ids(sliced: Path, order: list[int]) -> dict[int, int]:
+    """{object id in the sliced 3MF: object id in the source and retargeted 3MF}.
+
+    BambuStudio renumbers objects and meshes on export, in build-item order (each
+    object's parts first, then the object). The ids only survive when the source
+    numbering already follows the retargeted build order. The build-item order and
+    the component order inside an object do survive, so the k-th build item of the
+    sliced file is ``order[k]`` (``retarget.json["order"]``)."""
+    import re
+    import zipfile
+
+    with zipfile.ZipFile(sliced) as z:
+        text = z.read("3D/3dmodel.model").decode("utf-8")
+    ids = [int(x) for x in re.findall(r'<item\b[^>]*?\bobjectid="(\d+)"', text[text.rfind("<build"):])]
+    if len(ids) != len(order) or len(set(ids)) != len(ids):
+        raise JobError(f"{sliced} has build items {ids}; the retarget order is {order}")
+    return dict(zip(ids, order))
+
+
 # ---------------------------------------------------------------- presets
 
 def _read_preset(root: Path, kind: str, name: str) -> dict:

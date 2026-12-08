@@ -87,6 +87,7 @@ from scipy.spatial import ConvexHull
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bambu_job import CLEARANCE_KEYS, Job, JobError, effective_process, machine_preset, num, write_json  # noqa: E402
 
+ROOT_MODEL = "3D/3dmodel.model"
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
 SEAT_TOL = 0.05
@@ -258,7 +259,9 @@ def read_root(text: str):
         oid = int(o.get("id"))
         comps = o.find(f"{{{CORE}}}components")
         if o.find(f"{{{CORE}}}mesh") is not None:
-            raise JobError(f"root object {oid} carries a mesh; only Bambu component objects are supported")
+            if comps is not None:
+                raise JobError(f"root object {oid} carries both a mesh and components")
+            continue  # a mesh stored in the root model; a component without p:path refers to it
         if comps is None:
             continue
         parts = []
@@ -273,7 +276,10 @@ def read_root(text: str):
         A, t = parse_tf(it.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0"))
         if uniform_scale(A) is None:
             raise JobError(f"build item {it.get('objectid')} has a non-uniform scale transform")
-        items.append((int(it.get("objectid")), A, t))
+        oid = int(it.get("objectid"))
+        if oid not in objects:
+            raise JobError(f"build item {oid} is not a component object; only Bambu component objects are supported")
+        items.append((oid, A, t))
     return objects, items
 
 
@@ -404,7 +410,7 @@ def retarget(job: Job) -> dict:
     proj = json.loads(zin.read("Metadata/project_settings.config"))
     proc, _ = effective_process(job, proj)
 
-    objects, items = read_root(zin.read("3D/3dmodel.model").decode("utf-8"))
+    objects, items = read_root(zin.read(ROOT_MODEL).decode("utf-8"))
     item_by_obj = {oid: (A, t) for oid, A, t in items}
     if len(item_by_obj) != len(items):
         raise JobError("an object has more than one build item; multiple instances are not supported")
@@ -414,11 +420,15 @@ def retarget(job: Job) -> dict:
     meshes: dict[int, Mesh] = {}
     for parts in objects.values():
         for p in parts:
-            f = p.path.lstrip("/")
+            f = (p.path or ROOT_MODEL).lstrip("/")  # no p:path: the mesh is an object of the root model
             if f not in mesh_files:
+                if f not in names:
+                    raise JobError(f"part {p.key} references mesh file {f}, which is not in the 3MF")
                 text = zin.read(f).decode("utf-8")
                 mesh_files[f] = text
                 for m in OBJ_RE.finditer(text):
+                    if "<mesh>" not in m.group(0):
+                        continue  # a component object of the root model
                     mid = int(m.group(1))
                     if mid in meshes:
                         raise JobError(f"mesh id {mid} appears in two mesh files")
@@ -555,7 +565,17 @@ def retarget(job: Job) -> dict:
     out = job.retargeted
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    root_text = zin.read("3D/3dmodel.model").decode("utf-8")
+    changed_mesh_files = {}
+    for f, text in mesh_files.items():
+        blocks = [m for m in meshes.values() if m.file == f]
+        if any(m.changed_vertices or m.paint for m in blocks):
+            for m in blocks:
+                if m.changed_vertices or m.paint:
+                    text = text.replace(m.block, m.render(), 1)
+            changed_mesh_files[f] = text
+
+    # meshes stored in the root model are rewritten there, before the component and build edits
+    root_text = changed_mesh_files.pop(ROOT_MODEL, None) or zin.read(ROOT_MODEL).decode("utf-8")
     # component transforms (seat)
     seated = {s["part"] for s in seat}
     for oid, parts in objects.items():
@@ -637,22 +657,13 @@ def retarget(job: Job) -> dict:
         proj[k] = mach[k]
     proj_text = json.dumps(proj, indent=4, ensure_ascii=False) + "\n"
 
-    changed_mesh_files = {}
-    for f, text in mesh_files.items():
-        blocks = [m for m in meshes.values() if m.file == f]
-        if any(m.changed_vertices or m.paint for m in blocks):
-            for m in blocks:
-                if m.changed_vertices or m.paint:
-                    text = text.replace(m.block, m.render(), 1)
-            changed_mesh_files[f] = text
-
     tmp = out.with_suffix(".tmp")
     with zipfile.ZipFile(tmp, "w") as zout:
         for info in zin.infolist():
             n = info.filename
             if n in dropped:
                 continue
-            if n == "3D/3dmodel.model":
+            if n == ROOT_MODEL:
                 data = root_text.encode()
             elif n == "Metadata/model_settings.config":
                 data = settings_text.encode()
