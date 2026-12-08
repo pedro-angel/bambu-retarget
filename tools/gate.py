@@ -21,6 +21,11 @@ default) and:
 * on NO-GO, deletes a deliverable at that path whose SHA-256 matches that record
   (an earlier output of this tool) and says so in the report; a file there that
   this tool did not write is left alone and named in the report;
+* on NO-GO, also copies the sliced project to ``no-go/<deliverable name>`` next to
+  the deliverable path (``review_copy``), so that the owner can open the rejected
+  result in the slicer; that copy is not a deliverable. It is recorded in
+  ``build/<name>/gate_review.json`` and removed on the next GO; a file there that
+  this tool did not write is left alone and named in the report;
 * on "NO-GO aceptado" (every red deciding row is covered by an exception
   declared in the job), copies the deliverable as on GO.
 
@@ -613,6 +618,33 @@ def publish(v: str, sliced: Path, dp: Path, record: Path) -> str:
     return msg
 
 
+def review_copy(v: str, sliced: Path, rp: Path, record: Path) -> str:
+    """On NO-GO, copy the sliced project to ``rp`` for inspection (not a
+    deliverable); otherwise remove this tool's earlier copy. Only a file this
+    tool wrote (path and SHA-256 in ``record``) is replaced or removed. Returns
+    the sentence for the report ("" when there is nothing to say)."""
+    rec = json.loads(record.read_text()) if record.is_file() else {}
+    own = rp.is_file() and rec.get("path") == str(rp) and rec.get("sha256") == _sha256(rp)
+    if rp.exists() and not own:
+        return (f" Existe `{rp}`, pero no lo copió esta puerta (o ha cambiado desde entonces): no se ha tocado "
+                "y no corresponde a este resultado.")
+    if v != "NO-GO":
+        if own:
+            rp.unlink()
+            record.unlink()
+            return f" Se ha borrado la copia de revisión `{rp}` de una ejecución anterior con NO-GO."
+        return ""
+    if not sliced.is_file():
+        return f" No hay copia de revisión: `{sliced}` no existe."
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = rp.with_name(rp.name + ".tmp")
+    shutil.copyfile(sliced, tmp)
+    os.replace(tmp, rp)
+    record.write_text(json.dumps({"path": str(rp), "sha256": _sha256(rp)}, indent=1))
+    return (f" Copia de revisión del proyecto laminado RECHAZADO en `{rp}`: sirve para abrirlo en BambuStudio "
+            "y examinarlo, no es un entregable.")
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -654,6 +686,7 @@ def main(argv=None) -> int:
     sha = _sha256(dp) if dp.is_file() else None
     if sha:
         note += f" SHA-256 del fichero presente: `{sha}`."
+    note += review_copy(v, build / "slice" / "sliced.3mf", dp.parent / "no-go" / dp.name, build / "gate_review.json")
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(render_report(rows, vg, vf, plan, note, unused, prints, sha))
     for r in rows:

@@ -276,6 +276,35 @@ def test_main_go_then_nogo_removes_own_deliverable(tmp_path, monkeypatch):
     assert "NO-GO" in rep and "Se ha borrado" in rep
 
 
+def test_main_nogo_writes_review_copy_and_go_removes_it(tmp_path, monkeypatch):
+    job, b = _setup(tmp_path, monkeypatch)
+    good = (b / "verify_fit.json").read_text()
+    bad = vf_ok()
+    bad["joints"][0]["p25"] = 0.5
+    (b / "verify_fit.json").write_text(json.dumps(bad))
+    assert G.main([str(job)]) == 1
+    rp = tmp_path / "out/t/no-go/T.3mf"
+    assert rp.read_text() == "PK fake" and not (tmp_path / "out/t/T.3mf").exists()
+    rep = (tmp_path / "out/t/report.md").read_text()
+    assert "NO-GO" in rep and "out/t/no-go/T.3mf" in rep and "no es un entregable" in rep
+    (b / "verify_fit.json").write_text(good)
+    assert G.main([str(job)]) == 0
+    assert not rp.exists() and (tmp_path / "out/t/T.3mf").read_text() == "PK fake"
+
+
+def test_main_nogo_leaves_foreign_review_copy(tmp_path, monkeypatch):
+    job, b = _setup(tmp_path, monkeypatch)
+    rp = tmp_path / "out/t/no-go/T.3mf"
+    rp.parent.mkdir(parents=True)
+    rp.write_text("someone else's file")
+    bad = vf_ok()
+    bad["joints"][0]["p25"] = 0.5
+    (b / "verify_fit.json").write_text(json.dumps(bad))
+    assert G.main([str(job)]) == 1
+    assert rp.read_text() == "someone else's file"
+    assert "no lo copió esta puerta" in (tmp_path / "out/t/report.md").read_text()
+
+
 def test_main_nogo_leaves_foreign_file(tmp_path, monkeypatch):
     job, b = _setup(tmp_path, monkeypatch)
     dp = tmp_path / "out/t/T.3mf"
