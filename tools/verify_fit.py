@@ -82,9 +82,10 @@ def socket_stats(mesh: trimesh.Trimesh, center, r_ball: float, print_rot=None, a
     """Statistics of a concave spherical socket around ``center`` for a ball of
     radius ``r_ball`` (same units as the mesh).
 
-    Surface samples with radius in [0.85, 1.10] r_ball and normal pointing to
-    the centre form the socket. ``axis`` = mouth direction (default: minus the
-    mean of the sample directions). Per azimuth sector the narrowest opening on
+    Surface samples in the socket window (``meshops.socket_vertices``: radius
+    in [0.85, 1.10] r_ball, normal pointing to the centre) form the socket.
+    ``axis`` = mouth direction (default: minus the mean of the sample
+    directions). Per azimuth sector the narrowest opening on
     the mouth side (``a > 0``) is taken; ``lip = r_ball - median(sector minima)``
     (= the undercut of a snap ball). ``interior`` = median radius - r_ball over
     samples deeper than ``DEEP_DEG``; ``overhang`` = the same over the deep
@@ -104,7 +105,7 @@ def socket_stats(mesh: trimesh.Trimesh, center, r_ball: float, print_rot=None, a
     q = pts - c
     r = np.linalg.norm(q, axis=1)
     u = q / np.maximum(r, 1e-12)[:, None]
-    sel = (r > 0.85 * r_ball) & (r < 1.10 * r_ball) & ((-u * nrm).sum(1) > 0.5)
+    sel = MO.socket_vertices(pts, nrm, c, r_ball)
     if sel.sum() < 100:
         return {"n_samples": int(sel.sum())}
     q, r, u = q[sel], r[sel], u[sel]

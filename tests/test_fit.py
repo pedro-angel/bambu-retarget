@@ -476,3 +476,81 @@ def test_bad_rays_and_mesh_fail_cleanly():
     vb[0] = np.nan
     with pytest.raises(ValueError):
         MO._ray_first(vb, f, o[:1], d[:1])
+
+
+# ------------------------------------------------------------------ socket selection
+
+
+def relief_socket(r_ball=10.0, r_socket=10.2, relief=0.75, relief_deg=(70.0, 85.0), axis=(0, 0, 1.0)):
+    """Solid with a closed spherical cavity (the socket, normals towards the centre) inside an outer
+    ball of radius 3 r_ball. Cavity vertices whose polar angle from ``axis`` lies in ``relief_deg``
+    are pushed out radially by ``relief``: a relief ring, inward-facing and inside the socket window
+    but off the socket sphere. Returns (vertices, faces, ring mask, polar angle)."""
+    inner = trimesh.creation.icosphere(subdivisions=4)
+    vi = np.asarray(inner.vertices, float) * r_socket
+    th = MO.polar_angle_deg(vi, np.zeros(3), np.asarray(axis, float))
+    ring = (th >= relief_deg[0]) & (th <= relief_deg[1])
+    vi[ring] *= (r_socket + relief) / r_socket
+    outer = trimesh.creation.icosphere(subdivisions=2, radius=3 * r_ball)
+    v = np.vstack([vi, outer.vertices])
+    f = np.vstack([np.asarray(inner.faces)[:, ::-1], np.asarray(outer.faces) + len(vi)])
+    n = len(vi)
+    return v, f, np.r_[ring, np.zeros(len(outer.vertices), bool)], np.r_[th, np.full(len(outer.vertices), np.nan)], n
+
+
+def test_socket_vertices_on_sphere_excludes_relief_ring():
+    v, f, ring, th, n = relief_socket()
+    nrm = MO.vertex_normals(v, f)
+    window = MO.socket_vertices(v, nrm, np.zeros(3), 10.0)
+    assert window[ring].all()  # the ring lies inside the candidate window
+    on = MO.socket_vertices(v, nrm, np.zeros(3), 10.0, r_socket=10.2)
+    assert not on[ring].any()
+    assert on[:n][~ring[:n]].all() and not on[n:].any()
+    assert MO.socket_window(10.0) == pytest.approx((8.5, 11.0))
+
+
+def test_reprofile_moves_only_the_socket_sphere():
+    import fit_apply as FAp
+
+    r_ball, r_socket, k = 10.0, 10.2, 0.5  # mesh units are original mm; final = mesh * k
+    v, f, ring, th, n = relief_socket(r_ball, r_socket)
+    rim, band, blend = 40.0, 10.0, 5.0
+    r_int_final = r_ball * k + 0.11
+    zone = {"kind": "reprofile", "center": np.zeros(3), "radius": r_ball, "axis": np.array([0, 0, 1.0]),
+            "down_dir": np.array([0, 0, -1.0]),
+            "params": {"tol_final": 0.3, "falloff_final": 1.0, "theta_rim_deg": rim, "band_deg": band,
+                       "blend_deg": blend, "r_interior_final": r_int_final, "overhang_extra_final": 0.0,
+                       "overhang_deg": 45.0, "r_band_final": None, "socket_r_interior_orig": r_socket,
+                       "r_window_orig": [0.85 * r_ball, 1.10 * r_ball]}}
+    out, st = FAp.apply_part(v, f, 0.0, k, {"thin_guard": 0.22, "thin_ramp": 0.05}, [zone])
+    # the ring would be pulled (10.95 - 10.22) * 0.5 = 0.365 final, beyond the 0.35 limit
+    assert np.array_equal(out[ring], v[ring])
+    interior = np.zeros(len(v), bool)
+    interior[:n] = (th[:n] >= rim + band + blend) & ~ring[:n]
+    assert np.allclose(np.linalg.norm(out[interior], axis=1), r_int_final / k, atol=1e-9)
+    beyond_band = np.zeros(len(v), bool)  # blend and interior move; the mouth band keeps its radius
+    beyond_band[:n] = (th[:n] > rim + band) & ~ring[:n]
+    assert st["socket_vertices_moved"] == int(beyond_band.sum())
+    assert st["limit_ok"] and st["flipped"] == 0
+    assert st["max_disp_reprofile"] == pytest.approx((r_int_final / k - r_socket) * k, abs=1e-5)
+
+
+def test_plan_apply_verify_share_one_socket_selection(monkeypatch):
+    import verify_fit as V
+
+    calls = []
+    real = MO.socket_vertices
+
+    def spy(*a, **kw):
+        calls.append(kw.get("r_socket"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(MO, "socket_vertices", spy)
+    s = trimesh.creation.icosphere(subdivisions=4, radius=10.2)
+    m = trimesh.Trimesh(s.vertices, np.asarray(s.faces)[:, ::-1], process=False)
+    for call in (lambda: FP.mouth_opening(m.vertices, m.vertex_normals, np.zeros(3), [0, 0, 1.0], 10.0),
+                 lambda: FP.socket_profile(m, np.zeros(3), 10.0),
+                 lambda: V.socket_stats(m, np.zeros(3), 10.0, rng=np.random.default_rng(0), spacing=0.2)):
+        calls.clear()
+        call()
+        assert calls  # every measurement of a socket goes through meshops.socket_vertices

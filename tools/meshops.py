@@ -826,13 +826,37 @@ def sphere_zone_mask(vertices, center, radius: float, tol: float, falloff: float
     return 1.0 - smoothstep((r - edge) / falloff)
 
 
-def socket_vertices(vertices, normals, center, r_lo: float, r_hi: float, min_inward: float = 0.5):
-    """Mask of vertices on a concave spherical socket around ``center``: radius in
-    [r_lo, r_hi] and outward surface normal pointing towards the centre."""
+SOCKET_WINDOW = (0.85, 1.10)  # socket candidates: radius within these multiples of the ball radius
+SPHERE_RTOL = 0.004           # on the socket sphere: |r - r_socket| <= SPHERE_RTOL * r_socket
+
+
+def socket_window(r_ball: float) -> tuple[float, float]:
+    """Radius window of socket candidates for a ball of radius ``r_ball``."""
+    return SOCKET_WINDOW[0] * r_ball, SOCKET_WINDOW[1] * r_ball
+
+
+def socket_vertices(vertices, normals, center, r_ball: float, r_socket: float | None = None,
+                    min_inward: float = 0.5):
+    """Mask of points (vertices or surface samples, with their outward normals)
+    on a concave spherical socket around ``center`` for a ball of radius
+    ``r_ball``: radius in ``socket_window(r_ball)`` and normal pointing towards
+    the centre (``-u . n >= min_inward``). This window is what socket
+    measurements see (mouth opening, interior, rim).
+
+    With ``r_socket`` (the socket's own sphere radius about ``center``) only the
+    points on that sphere: ``|r - r_socket| <= SPHERE_RTOL * r_socket``, the
+    tolerance by which ``fit_plan.socket_profile`` finds the rim. This is the
+    set a re-profile moves: other inward-facing surface in the window (a
+    relief ring or groove next to the mouth) is not part of the sphere and
+    keeps its scaled shape."""
     q = np.asarray(vertices, float) - np.asarray(center, float)
     r = np.linalg.norm(q, axis=1)
     u = q / np.where(r == 0, 1, r)[:, None]
-    return (r >= r_lo) & (r <= r_hi) & ((-u * normals).sum(1) >= min_inward)
+    lo, hi = socket_window(r_ball)
+    sel = (r >= lo) & (r <= hi) & ((-u * normals).sum(1) >= min_inward)
+    if r_socket is not None:
+        sel &= np.abs(r - r_socket) <= SPHERE_RTOL * r_socket
+    return sel
 
 
 def polar_angle_deg(vertices, center, axis) -> np.ndarray:

@@ -19,8 +19,9 @@ coincident vertices welded) and are written back in the original order.
 Per vertex (final mm): ``delta_v = delta_part * guard(thickness) * prod(1 - zone)``
 where ``guard`` is 0 below ``thin_guard + 2 delta`` (smooth over ``thin_ramp``)
 and each protect / reprofile zone is a solid ball ``radius + zone_tol`` with a
-``zone_falloff`` transition. Socket vertices of a reprofile zone are then moved
-radially to the plan's targets. Final-mm lengths become mesh units by dividing
+``zone_falloff`` transition. Vertices on the socket sphere of a reprofile zone
+(``meshops.socket_vertices`` with the socket radius) are then moved radially to
+the plan's targets; other surface in the socket window keeps its scaled shape. Final-mm lengths become mesh units by dividing
 by ``s`` and the part's own uniform transform scale.
 """
 
@@ -72,7 +73,10 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
         if z["kind"] != "reprofile":
             continue
         p = z["params"]
-        sel = MO.socket_vertices(vm, nrm, z["center"], p["r_window_orig"][0], p["r_window_orig"][1])
+        if p.get("socket_r_interior_orig") is None:
+            die(f"reprofile zone {p.get('joint')}: fit_plan.json has no socket_r_interior_orig (re-run fit_plan)")
+        # only the socket sphere moves (meshops.socket_vertices with r_socket)
+        sel = MO.socket_vertices(vm, nrm, z["center"], z["radius"], r_socket=p["socket_r_interior_orig"])
         tgt = MO.socket_target_radius(vm, z["center"], z["axis"], p["theta_rim_deg"], p["band_deg"],
                                       p["blend_deg"], p["r_interior_final"] / k, p["overhang_extra_final"] / k,
                                       z["down_dir"], p["overhang_deg"],

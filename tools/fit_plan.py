@@ -220,7 +220,7 @@ def socket_profile(mesh: trimesh.Trimesh, center, r_ball: float):
     """Socket around ``center`` on ``mesh`` (assembled pose): mouth axis, rim
     polar angle, interior radius, narrowest mouth opening."""
     v, n = mesh.vertices, mesh.vertex_normals
-    sel = MO.socket_vertices(v, n, center, 0.85 * r_ball, 1.10 * r_ball)
+    sel = MO.socket_vertices(v, n, center, r_ball)
     if sel.sum() < 20:
         return None
     q = v[sel] - center
@@ -231,7 +231,7 @@ def socket_profile(mesh: trimesh.Trimesh, center, r_ball: float):
     th = np.degrees(np.arccos(np.clip(u @ axis, -1, 1)))
     deep = (th > 90) & (th < 150)
     r_int = float(np.median(r[deep])) if deep.any() else float(np.median(r))
-    tol = 0.004 * r_int
+    tol = MO.SPHERE_RTOL * r_int
     # rim: walk from the equator towards the mouth until the radius leaves the sphere
     theta_rim = 90.0
     for lo in np.arange(89.0, -1.0, -1.0):
@@ -251,7 +251,7 @@ def mouth_opening(vertices, normals, center, axis, r_ball: float, sectors: int =
     sector, the minimum distance from the mouth axis of socket-wall vertices
     with polar angle < 90 deg; returns (median over sectors, per-sector list).
     The median keeps local overhangs (e.g. a brow over an eye) from deciding."""
-    sel = MO.socket_vertices(vertices, normals, center, 0.85 * r_ball, 1.10 * r_ball)
+    sel = MO.socket_vertices(vertices, normals, center, r_ball)
     q = vertices[sel] - center
     ax = I.unit(np.asarray(axis, float))
     a = q @ ax
@@ -430,7 +430,9 @@ def main(argv=None) -> int:
                                      "down_dir": I.r3(print_down[b], 5),
                                      "theta_rim_deg": prof["theta_rim_deg"],
                                      "band_deg": fit["eye_mouth_band_deg"], "blend_deg": fit["eye_blend_deg"],
-                                     "r_window_orig": [round(0.85 * R, 4), round(1.10 * R, 4)],
+                                     # informational: fit_apply selects with meshops.socket_vertices
+                                     # from the zone radius and socket_r_interior_orig
+                                     "r_window_orig": [round(x, 4) for x in MO.socket_window(R)],
                                      "r_ball_final": round(R * s, 5),
                                      "r_interior_final": round(R * s + fit["eye_interior"] + bias, 5),
                                      "overhang_extra_final": fit["eye_overhang_extra"],
