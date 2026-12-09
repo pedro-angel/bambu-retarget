@@ -893,35 +893,59 @@ def reprofile_socket(vertices, center, r_target_fn) -> np.ndarray:
 # --------------------------------------------------------------------------
 
 
-def solve_deltas(keys, equations, delta_max: float, w: float, fixed: dict | None = None):
+def solve_deltas(keys, equations, delta_max: float, w: float, band: tuple[float, float],
+                 fixed: dict | None = None):
     """Per-part retraction from joint equations ``delta_a + delta_b = rhs``.
 
-    Minimises ``sum delta^2 + w * sum residual^2`` with ``0 <= delta <= delta_max``
+    Minimises ``sum delta^2 + w * sum c(residual)`` with ``0 <= delta <= delta_max``
     over the free parts; parts in ``fixed`` keep their given value (moved to the
-    right-hand side). ``equations`` = [(a, b, rhs)]. Returns (deltas dict,
-    residuals list in equation order, residual = delta_a + delta_b - rhs).
+    right-hand side). ``equations`` = [(a, b, rhs)]. ``band = (lo, hi)``, with
+    ``0 < lo <= hi``, is the accepted residual range ``[-lo, +hi]``: ``c(r) = r^2``
+    for ``r >= 0`` and ``(hi / lo)^2 r^2`` for ``r < 0``, so ``-lo`` costs as much
+    as ``+hi`` (``lo == hi`` is the plain symmetric penalty). Returns (deltas
+    dict, residuals list in equation order, residual = delta_a + delta_b - rhs).
+
+    The piecewise penalty is solved exactly as one bounded linear least-squares
+    problem: with ``W = w (hi/lo)^2`` and a slack ``p_i >= 0`` per equation,
+    ``min_p W ((r - p)^2 + g p^2)`` with ``g = rho / (1 - rho)``,
+    ``rho = (lo/hi)^2``, equals ``W r^2`` for ``r <= 0`` and
+    ``W rho r^2 = w r^2`` for ``r > 0``.
     """
     from scipy.optimize import lsq_linear
 
+    lo, hi = (float(x) for x in band)
+    if not (0 < lo <= hi):
+        raise ValueError(f"solve_deltas: band must satisfy 0 < lo <= hi, got {band!r}")
+    rho = (lo / hi) ** 2
+    W = w / rho
     fixed = dict(fixed or {})
     free = [k for k in keys if k not in fixed]
     ix = {k: i for i, k in enumerate(free)}
+    ns = len(equations) if rho < 1 else 0  # slack per equation; none for a symmetric band
+    nf = len(free)
     rows, rhs = [], []
-    for a, b, r in equations:
-        row = np.zeros(len(free))
+    for i, (a, b, r) in enumerate(equations):
+        row = np.zeros(nf + ns)
         rr = r
         for k in (a, b):
             if k in ix:
                 row[ix[k]] += 1
             else:
                 rr -= fixed.get(k, 0.0)
-        rows.append(row * np.sqrt(w))
-        rhs.append(rr * np.sqrt(w))
-    A = np.vstack(rows + [np.eye(len(free))]) if free else np.zeros((0, 0))
-    y = np.concatenate([rhs, np.zeros(len(free))])
+        if ns:
+            row[nf + i] = -1.0
+        rows.append(row * np.sqrt(W))
+        rhs.append(rr * np.sqrt(W))
+    reg = np.zeros((nf + ns, nf + ns))
+    reg[:nf, :nf] = np.eye(nf)
+    if ns:
+        reg[nf:, nf:] = np.eye(ns) * np.sqrt(W * rho / (1 - rho))
+    A = np.vstack(rows + [reg])
+    y = np.concatenate([rhs, np.zeros(nf + ns)])
     out = dict(fixed)
     if free:
-        sol = lsq_linear(A, y, bounds=(0.0, delta_max), method="bvls", tol=1e-12)
+        upper = np.r_[np.full(nf, float(delta_max)), np.full(ns, np.inf)]
+        sol = lsq_linear(A, y, bounds=(np.zeros(nf + ns), upper), method="bvls", tol=1e-12)
         out.update({k: float(sol.x[ix[k]]) for k in free})
     res = [out.get(a, 0.0) + out.get(b, 0.0) - r for a, b, r in equations]
     return out, res

@@ -20,7 +20,7 @@ The tools ship with this plugin; run them through the `bambu-retarget` launcher,
 ## Principles (do not relax them)
 
 - Printer error is absolute (it does not shrink with the model). Scaling down by `s` shrinks every original clearance by `s` and removes the margin. Restore the absolute clearance per joint.
-- Restoration is per-part 3D retraction (`delta`): each part's surface moves inward by delta, not a global offset. Solve is bounded: minimise `sum(d^2) + w sum(res^2)`, `0 <= d <= delta_max`, over verified clearance and press joints; the residual per joint is reported before meshes are touched.
+- Restoration is per-part 3D retraction (`delta`): each part's surface moves inward by delta, not a global offset. Solve is bounded: minimise `sum(d^2) + w sum(c(res))`, `0 <= d <= delta_max`, where `c(r) = r^2` for `r >= 0` and `(JOINT_HI / JOINT_LO)^2 r^2` for `r < 0` (the gate's joint band, so a residual of `-0.02` costs as much as `+0.05`), over verified clearance and press joints; the residual per joint is reported before meshes are touched.
 - Snap-ball surfaces are never retracted: protected zones (delta 0, smooth falloff). The scaled undercut is kept.
 - Lipped sockets (eye type) are re-profiled: interior radius = ball radius + `eye_interior`; the mouth band stays as scaled (`lip = "scaled"`, keeps the original relative interference); extra `eye_overhang_extra` where the ceiling overhangs more than 45 degrees in print pose.
 - Thin parts are pinned at delta 0 (`thin_guard`); a local guard also zeroes delta where thickness is below `thin_guard + 2 delta`.

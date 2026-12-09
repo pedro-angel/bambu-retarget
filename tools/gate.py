@@ -53,7 +53,8 @@ Exit 0 = GO or NO-GO aceptado, 1 = NO-GO (including missing or stale inputs,
 named in the report), 2 = malformed job (nothing written).
 
 Thresholds: the bands below (joint, lip, undercut, height, coverage, re-seat) are
-this tool's; ``verify_fit.py`` imports them only to print bounds. Displacement
+this tool's; ``verify_fit.py`` imports them to print bounds and ``fit_plan.py``
+imports ``JOINT_LO`` / ``JOINT_HI`` to weight its residual penalty. Displacement
 limits come from the fit plan (``max(2 delta, 0.01)``, the part's
 ``thicken.max`` for thickened parts, each eye re-profile zone's
 ``max_disp_final``) and are cross-checked against ``fit_apply.json``'s ``limit``;

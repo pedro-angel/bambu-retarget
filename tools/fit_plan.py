@@ -12,10 +12,11 @@ Usage::
 Reads ``job.toml`` (``name``, ``source``), ``models/<name>/fit.toml`` ([fit]
 policy, paths of the poses and joints files) and ``joints.toml``. Measures each
 joint's original p25 gap in the assembled pose (``inspect_3mf.analyse_pair``),
-solves the bounded problem ``min sum(d^2) + w sum(res^2)``, ``0 <= d <= delta_max``
-over verified clearance / press joints, iterates with the height rule
-``s = (target_height + d_top + d_bottom) / H_orig`` to a fixed point, fits the
-ball / socket spheres and writes ``build/<name>/fit_plan.json``.
+solves the bounded problem ``min sum(d^2) + w sum(c(res))``, ``0 <= d <= delta_max``
+over verified clearance / press joints (``c`` weights a negative residual by
+``(JOINT_HI / JOINT_LO)^2``, the gate's joint band; ``meshops.solve_deltas``),
+iterates with the height rule ``s = (target_height + d_top + d_bottom) / H_orig``
+to a fixed point, fits the ball / socket spheres and writes ``build/<name>/fit_plan.json``.
 
 Zone coordinates (``center``, ``radius``, ``params.axis``, ``params.down_dir``)
 are in the assembled pose at original scale (poses are rigid, so they equal
@@ -36,6 +37,7 @@ import trimesh
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit_assembly as FA  # noqa: E402
+import gate as G  # noqa: E402
 import inspect_3mf as I  # noqa: E402
 import meshops as MO  # noqa: E402
 
@@ -152,7 +154,9 @@ def plan_deltas(part_table: dict, joints: list, gaps: dict, thick_p5_orig: dict,
         rhs = max(0.0, tgt - s * gaps[i])
         eqs.append((j["a"], j["b"], rhs))
     free = sorted({k for _, j in solve for k in (j["a"], j["b"]) if k not in pinned})
-    deltas, res = MO.solve_deltas(free, eqs, fit["delta_max"], fit["w"], fixed={k: 0.0 for k in pinned})
+    # the residual penalty follows the gate's joint band: tight by JOINT_LO costs as much as loose by JOINT_HI
+    deltas, res = MO.solve_deltas(free, eqs, fit["delta_max"], fit["w"], band=(G.JOINT_LO, G.JOINT_HI),
+                                  fixed={k: 0.0 for k in pinned})
     out = {}
     for k, v in part_table.items():
         if k in pinned:

@@ -122,13 +122,67 @@ def test_fix_flips_removes_inversions():
 def test_bounded_solve_three_joint_chain():
     keys = ["A", "B", "C", "D"]
     eqs = [("A", "B", 0.09), ("B", "C", 0.30), ("C", "D", 0.15)]  # the middle one is infeasible (> 2 delta_max)
-    d, res = MO.solve_deltas(keys, eqs, delta_max=0.10, w=100.0)
+    d, res = MO.solve_deltas(keys, eqs, delta_max=0.10, w=100.0, band=(0.02, 0.05))
     assert all(0 <= d[k] <= 0.10 + 1e-12 for k in keys)
     assert len(res) == 3
     assert abs(res[0]) < 0.02 and abs(res[2]) < 0.02
     assert res[1] < -0.02  # reported, not hidden
     for (a, b, r), rr in zip(eqs, res):
         assert rr == pytest.approx(d[a] + d[b] - r)
+
+
+# One free part shared by five joints whose other sides are pinned: four joints need nothing, one
+# needs 0.035 (the shape of the lid of Present #1).
+SHARED = [("L", "P1", 0.0), ("L", "P2", 0.0), ("L", "P3", 0.0), ("L", "P4", 0.0), ("L", "P5", 0.035)]
+PINNED = {k: 0.0 for k in ("P1", "P2", "P3", "P4", "P5")}
+
+
+def test_solve_symmetric_band_is_plain_least_squares():
+    # lo == hi: sum d^2 + w sum res^2; one free part: d = w sum(rhs) / (1 + n w)
+    d, res = MO.solve_deltas(["L"], SHARED, delta_max=0.05, w=100.0, fixed=PINNED, band=(0.05, 0.05))
+    assert d["L"] == pytest.approx(100 * 0.035 / (1 + 5 * 100), abs=1e-9)
+    assert res[4] < -0.02  # the symmetric penalty leaves the tight joint below the gate band
+
+
+def test_solve_asymmetric_band_tight_side_costs_hi_over_lo_squared():
+    # band (0.02, 0.05): a negative residual costs (0.05 / 0.02)^2 = 6.25 times a positive one of the
+    # same size, so -0.02 costs as much as +0.05. Here the four zero-rhs residuals are positive and
+    # the fifth negative: d = w * 6.25 * 0.035 / (1 + 4 w + 6.25 w)
+    d, res = MO.solve_deltas(["L"], SHARED, delta_max=0.05, w=100.0, fixed=PINNED, band=(0.02, 0.05))
+    assert d["L"] == pytest.approx(100 * 6.25 * 0.035 / (1 + 4 * 100 + 6.25 * 100), abs=1e-9)
+    assert res[4] < 0 < res[0]
+    assert all(-0.02 <= r <= 0.05 for r in res)
+    for (a, b, r), rr in zip(SHARED, res):
+        assert rr == pytest.approx(d.get(a, 0.0) + d.get(b, 0.0) - r)
+
+
+def test_solve_keeps_bounds_and_rejects_bad_band():
+    one = {"P": 0.0}
+    d, _ = MO.solve_deltas(["L"], [("L", "P", 0.5)], delta_max=0.05, w=100.0, fixed=one, band=(0.02, 0.05))
+    assert d["L"] == pytest.approx(0.05)
+    d, _ = MO.solve_deltas(["L"], [("L", "P", -0.5)], delta_max=0.05, w=100.0, fixed=one, band=(0.02, 0.05))
+    assert d["L"] == 0.0
+    for band in ((0.0, 0.05), (0.02, -0.05), (0.05, 0.02)):
+        with pytest.raises(ValueError):
+            MO.solve_deltas(["L"], SHARED, delta_max=0.05, w=100.0, fixed=PINNED, band=band)
+
+
+def test_plan_solves_with_the_gate_band(monkeypatch):
+    import gate as G
+
+    parts = {"L": {}, **{f"P{i}": {"pin": True} for i in range(1, 6)}}
+    joints = [{"a": "L", "b": f"P{i}", "type": "clearance", "status": "verified"} for i in range(1, 6)]
+    # cap 0.1, s 0.5: gap 0.3 scales to 0.15 >= target (rhs 0); gap 0.13 scales to 0.065 (rhs 0.035)
+    gaps = {0: 0.3, 1: 0.3, 2: 0.3, 3: 0.3, 4: 0.13}
+    pol = dict(POLICY, clearance_cap=0.1, delta_max=0.05)
+    out, rows = FP.plan_deltas(parts, joints, gaps, {}, pol, s=0.5)
+    assert [round(r["rhs"], 9) for r in rows] == [0.0, 0.0, 0.0, 0.0, 0.035]
+    k = (G.JOINT_HI / G.JOINT_LO) ** 2
+    assert out["L"]["delta"] == pytest.approx(100 * k * 0.035 / (1 + 4 * 100 + k * 100), abs=1e-9)
+    # one definition: the plan follows the gate's band
+    monkeypatch.setattr(G, "JOINT_LO", G.JOINT_HI)
+    out2, _ = FP.plan_deltas(parts, joints, gaps, {}, pol, s=0.5)
+    assert out2["L"]["delta"] == pytest.approx(100 * 0.035 / (1 + 5 * 100), abs=1e-9)
 
 
 POLICY = {"clearance_cap": 0.20, "press_target": 0.04, "default_delta": 0.03, "delta_max": 0.10,
