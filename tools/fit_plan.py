@@ -12,10 +12,13 @@ Usage::
 Reads ``job.toml`` (``name``, ``source``), ``models/<name>/fit.toml`` ([fit]
 policy, paths of the poses and joints files) and ``joints.toml``. Measures each
 joint's original p25 gap in the assembled pose (``inspect_3mf.analyse_pair``),
-solves the bounded problem ``min sum(d^2) + w sum(res^2)``, ``0 <= d <= delta_max``
-over verified clearance / press joints, iterates with the height rule
-``s = (target_height + d_top + d_bottom) / H_orig`` to a fixed point, fits the
-ball / socket spheres and writes ``build/<name>/fit_plan.json``.
+solves the bounded problem ``min sum(d^2) + w sum(c(res))``, ``0 <= d <= delta_max``
+over verified clearance / press joints (``c`` weights a negative residual by
+``(JOINT_HI / JOINT_LO)^2``, the gate's joint band; ``meshops.solve_deltas``),
+iterates with the height rule ``s = (target_height + d_top + d_bottom) / H_orig``
+to a fixed point, fits the ball / socket spheres and writes ``build/<name>/fit_plan.json``.
+A verified snap_ball joint with total ``bias`` > 0 (fit.toml plus joint) gets an
+enlarge zone on its socket (``snap_zones``); with bias 0 both sides are protected.
 
 Zone coordinates (``center``, ``radius``, ``params.axis``, ``params.down_dir``)
 are in the assembled pose at original scale (poses are rigid, so they equal
@@ -36,11 +39,13 @@ import trimesh
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit_assembly as FA  # noqa: E402
+import gate as G  # noqa: E402
 import inspect_3mf as I  # noqa: E402
 import meshops as MO  # noqa: E402
 
 JOINT_TYPES = ("clearance", "press", "snap_ball", "eye_socket")
 STATUSES = ("verified", "approx", "unverified")
+REPROFILE_MAX_DISP = 0.35  # final mm: displacement limit inside re-profile zones (fit_apply, gate)
 
 
 def die(msg: str):
@@ -152,7 +157,9 @@ def plan_deltas(part_table: dict, joints: list, gaps: dict, thick_p5_orig: dict,
         rhs = max(0.0, tgt - s * gaps[i])
         eqs.append((j["a"], j["b"], rhs))
     free = sorted({k for _, j in solve for k in (j["a"], j["b"]) if k not in pinned})
-    deltas, res = MO.solve_deltas(free, eqs, fit["delta_max"], fit["w"], fixed={k: 0.0 for k in pinned})
+    # the residual penalty follows the gate's joint band: tight by JOINT_LO costs as much as loose by JOINT_HI
+    deltas, res = MO.solve_deltas(free, eqs, fit["delta_max"], fit["w"], band=(G.JOINT_LO, G.JOINT_HI),
+                                  fixed={k: 0.0 for k in pinned})
     out = {}
     for k, v in part_table.items():
         if k in pinned:
@@ -200,6 +207,75 @@ def height_scale(target_h: float, h_orig: float, d_top: float, d_bottom: float) 
     return (target_h + d_top + d_bottom) / h_orig
 
 
+def snap_bias(j: dict, fit: dict) -> float:
+    """Total bias of a snap_ball joint (final mm): fit.toml ``bias`` + the
+    joint's ``bias``, as for every joint type. Exits on a non-number, on a
+    negative total (a socket smaller than the ball interferes with it over the
+    whole interior) and on a total above ``REPROFILE_MAX_DISP``."""
+    jid = f"{j['a']}-{j['b']}"
+    parts = (fit.get("bias", 0.0), j.get("bias", 0.0))
+    for x in parts:
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+            die(f"joint {jid}: bias {x!r} is not a number (final mm)")
+    b = float(parts[0] + parts[1])
+    if b < 0:
+        die(f"joint {jid}: snap_ball bias {b:g} (fit.toml {parts[0]:g} + joint {parts[1]:g}) is negative; a socket "
+            f"smaller than the ball would interfere with it over the whole interior, only bias >= 0 is supported")
+    if b > REPROFILE_MAX_DISP:
+        die(f"joint {jid}: snap_ball bias {b:g} exceeds the re-profile displacement limit {REPROFILE_MAX_DISP} (final mm)")
+    return b
+
+
+def snap_zones(a: str, b: str, c, R: float, sock: dict, prof: dict, s: float, k_b: float, fit: dict, j: dict,
+               sock_mesh: trimesh.Trimesh):
+    """Zones of a verified snap_ball joint. ``c``, ``R``: ball centre and radius;
+    ``sock``: fitted socket sphere (``center``, ``radius``); ``prof``: its
+    ``socket_profile``; ``k_b``: final mm per mesh unit of the socket part;
+    ``sock_mesh``: socket part in the assembled pose (outward faces).
+
+    Bias 0: both ball and socket are ``protect`` zones (left as scaled). Bias
+    > 0: the socket zone becomes a ``reprofile`` zone with ``mode = "enlarge"``:
+    fit_apply moves the socket surface with its mouth (``meshops.socket_surface``,
+    bounded by the zone's support) radially about the fitted socket centre by
+    the bias, with the ``meshops.socket_enlarge_target`` falloff. The predicted
+    undercut is measured as the original one (``mouth_opening``) on the socket
+    enlarged here. Returns (zones, extra fields for the spheres entry)."""
+    tol, fall = fit["zone_tol"], fit["zone_falloff"]
+    jid = f"{a}-{b}"
+    undercut = R - prof["rho_mouth_orig"]
+    bias = snap_bias(j, fit)
+    zones = [{"part": part, "kind": "protect", "center": I.r3(cc, 4), "radius": round(rad, 4),
+              "params": {"joint": jid, "tol_final": tol, "falloff_final": fall,
+                         "undercut_orig": round(undercut, 4), "undercut_target_final": round(undercut * s, 4)}}
+             for part, cc, rad in ((a, c, R), (b, np.asarray(sock["center"]), float(sock["radius"])))]
+    if bias == 0:
+        return zones, {}
+    cs, rs = np.array(zones[1]["center"]), zones[1]["radius"]
+    r_max = rs + (tol + fall) / k_b
+    v0, f = np.asarray(sock_mesh.vertices, float), np.asarray(sock_mesh.faces)
+    tgt, info = MO.socket_enlarge_target(v0, f, cs, rs, bias / k_b, r_max)
+    if info["cut"]:
+        die(f"joint {jid}: the socket surface of {b} continues beyond the zone (radius {r_max:.4f} mesh units); "
+            f"a bias cannot widen it as a whole")
+    v1, _, _ = MO.fix_flips(v0, MO.reprofile_socket(v0, cs, lambda _: tgt), f)
+    rho1, _ = mouth_opening(v1, trimesh.Trimesh(v1, f, process=False).vertex_normals, c, prof["axis"], R)
+    if rho1 <= prof["rho_mouth_orig"] + 1e-9:
+        die(f"joint {jid}: bias {bias:g} widens the socket of {b} but not its mouth (opening "
+            f"{prof['rho_mouth_orig']:.4f} -> {rho1:.4f}); the mouth surface does not face the socket centre")
+    pred = round((R - rho1) * s, 4)
+    zones[1] = {"part": b, "kind": "reprofile", "center": zones[1]["center"], "radius": rs,
+                "params": {"joint": jid, "mode": "enlarge", "bias_final": bias, "tol_final": tol,
+                           "falloff_final": fall, "surface_r_max_orig": round(r_max, 6),
+                           "blend_final": round(MO.SOCKET_ENLARGE_BLEND * bias, 5),
+                           "r_socket_scaled_final": round(rs * s, 5), "r_socket_target_final": round(rs * s + bias, 5),
+                           "rho_mouth_orig": round(prof["rho_mouth_orig"], 4), "rho_mouth_predicted_orig": round(rho1, 4),
+                           "undercut_orig": round(undercut, 4), "undercut_scaled_final": round(undercut * s, 4),
+                           "undercut_target_final": pred,
+                           "n_vertices_surface": info["surface"], "n_vertices_blend": info["blend"],
+                           "max_disp_final": REPROFILE_MAX_DISP}}
+    return zones, {"bias_final": bias, "undercut_scaled_final": round(undercut * s, 4), "undercut_predicted_final": pred}
+
+
 # --------------------------------------------------------------------------
 # geometry
 # --------------------------------------------------------------------------
@@ -216,7 +292,7 @@ def socket_profile(mesh: trimesh.Trimesh, center, r_ball: float):
     """Socket around ``center`` on ``mesh`` (assembled pose): mouth axis, rim
     polar angle, interior radius, narrowest mouth opening."""
     v, n = mesh.vertices, mesh.vertex_normals
-    sel = MO.socket_vertices(v, n, center, 0.85 * r_ball, 1.10 * r_ball)
+    sel = MO.socket_vertices(v, n, center, r_ball)
     if sel.sum() < 20:
         return None
     q = v[sel] - center
@@ -227,7 +303,7 @@ def socket_profile(mesh: trimesh.Trimesh, center, r_ball: float):
     th = np.degrees(np.arccos(np.clip(u @ axis, -1, 1)))
     deep = (th > 90) & (th < 150)
     r_int = float(np.median(r[deep])) if deep.any() else float(np.median(r))
-    tol = 0.004 * r_int
+    tol = MO.SPHERE_RTOL * r_int
     # rim: walk from the equator towards the mouth until the radius leaves the sphere
     theta_rim = 90.0
     for lo in np.arange(89.0, -1.0, -1.0):
@@ -247,7 +323,7 @@ def mouth_opening(vertices, normals, center, axis, r_ball: float, sectors: int =
     sector, the minimum distance from the mouth axis of socket-wall vertices
     with polar angle < 90 deg; returns (median over sectors, per-sector list).
     The median keeps local overhangs (e.g. a brow over an eye) from deciding."""
-    sel = MO.socket_vertices(vertices, normals, center, 0.85 * r_ball, 1.10 * r_ball)
+    sel = MO.socket_vertices(vertices, normals, center, r_ball)
     q = vertices[sel] - center
     ax = I.unit(np.asarray(axis, float))
     a = q @ ax
@@ -413,11 +489,9 @@ def main(argv=None) -> int:
         spheres.append(sp)
         tol, fall = fit["zone_tol"], fit["zone_falloff"]
         if j["type"] == "snap_ball":
-            for part, cc, rad in ((a, c, R), (b, np.asarray(sock["center"]), float(sock["radius"]))):
-                zones.append({"part": part, "kind": "protect", "center": I.r3(cc, 4), "radius": round(rad, 4),
-                              "params": {"joint": f"{a}-{b}", "tol_final": tol, "falloff_final": fall,
-                                         "undercut_orig": round(undercut, 4),
-                                         "undercut_target_final": round(undercut * s, 4)}})
+            zs, extra = snap_zones(a, b, c, R, sock, prof, s, s * part_scale[b], fit, j, asm[b])
+            zones += zs
+            sp.update(extra)
         else:
             bias = fit.get("bias", 0.0) + j.get("bias", 0.0)
             lip_orig = R - prof["rho_mouth_orig"]
@@ -426,7 +500,9 @@ def main(argv=None) -> int:
                                      "down_dir": I.r3(print_down[b], 5),
                                      "theta_rim_deg": prof["theta_rim_deg"],
                                      "band_deg": fit["eye_mouth_band_deg"], "blend_deg": fit["eye_blend_deg"],
-                                     "r_window_orig": [round(0.85 * R, 4), round(1.10 * R, 4)],
+                                     # informational: fit_apply selects with meshops.socket_vertices
+                                     # from the zone radius and socket_r_interior_orig
+                                     "r_window_orig": [round(x, 4) for x in MO.socket_window(R)],
                                      "r_ball_final": round(R * s, 5),
                                      "r_interior_final": round(R * s + fit["eye_interior"] + bias, 5),
                                      "overhang_extra_final": fit["eye_overhang_extra"],
@@ -440,7 +516,7 @@ def main(argv=None) -> int:
                                          / math.sin(math.radians(prof["theta_rim_deg"])), 5),
                                      "socket_r_interior_orig": round(prof["r_interior_orig"], 4),
                                      "tol_final": tol, "falloff_final": fall,
-                                     "max_disp_final": 0.35}})
+                                     "max_disp_final": REPROFILE_MAX_DISP}})
 
     jrows = []
     for i, j in enumerate(joints):
@@ -489,7 +565,9 @@ def main(argv=None) -> int:
     for sp in spheres:
         print(f"  sphere {sp['joint']}: ball r {sp['ball']['radius']} rms {sp['ball']['rms']}, socket r "
               f"{sp['socket']['radius']} rms {sp['socket']['rms']}, offset {sp['center_offset']}, "
-              f"rim {sp['socket_profile']['theta_rim_deg']} deg, undercut/lip orig {sp['undercut_orig']}")
+              f"rim {sp['socket_profile']['theta_rim_deg']} deg, undercut/lip orig {sp['undercut_orig']}"
+              + (f", bias {sp['bias_final']}: undercut final {sp['undercut_scaled_final']} -> "
+                 f"{sp['undercut_predicted_final']} predicted" if "bias_final" in sp else ""))
     print(f"wrote {out}", file=sys.stderr)
     return 0
 

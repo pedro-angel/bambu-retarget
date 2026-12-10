@@ -17,6 +17,9 @@ uses; callers convert final millimetres to mesh units before calling.
                        to 0 over ``falloff`` beyond it.
 * ``socket_target_radius`` / ``reprofile_socket`` - radial re-profiling of a
                        spherical socket with an untouched mouth band.
+* ``socket_surface`` / ``socket_enlarge_target`` - a socket's concave surface
+                       with its mouth, and its radial enlargement with a
+                       falloff over the edge-path distance.
 * ``solve_deltas``   - bounded least squares for per-part retraction.
 """
 
@@ -826,13 +829,37 @@ def sphere_zone_mask(vertices, center, radius: float, tol: float, falloff: float
     return 1.0 - smoothstep((r - edge) / falloff)
 
 
-def socket_vertices(vertices, normals, center, r_lo: float, r_hi: float, min_inward: float = 0.5):
-    """Mask of vertices on a concave spherical socket around ``center``: radius in
-    [r_lo, r_hi] and outward surface normal pointing towards the centre."""
+SOCKET_WINDOW = (0.85, 1.10)  # socket candidates: radius within these multiples of the ball radius
+SPHERE_RTOL = 0.004           # on the socket sphere: |r - r_socket| <= SPHERE_RTOL * r_socket
+
+
+def socket_window(r_ball: float) -> tuple[float, float]:
+    """Radius window of socket candidates for a ball of radius ``r_ball``."""
+    return SOCKET_WINDOW[0] * r_ball, SOCKET_WINDOW[1] * r_ball
+
+
+def socket_vertices(vertices, normals, center, r_ball: float, r_socket: float | None = None,
+                    min_inward: float = 0.5):
+    """Mask of points (vertices or surface samples, with their outward normals)
+    on a concave spherical socket around ``center`` for a ball of radius
+    ``r_ball``: radius in ``socket_window(r_ball)`` and normal pointing towards
+    the centre (``-u . n >= min_inward``). This window is what socket
+    measurements see (mouth opening, interior, rim).
+
+    With ``r_socket`` (the socket's own sphere radius about ``center``) only the
+    points on that sphere: ``|r - r_socket| <= SPHERE_RTOL * r_socket``, the
+    tolerance by which ``fit_plan.socket_profile`` finds the rim. This is the
+    set a re-profile moves: other inward-facing surface in the window (a
+    relief ring or groove next to the mouth) is not part of the sphere and
+    keeps its scaled shape."""
     q = np.asarray(vertices, float) - np.asarray(center, float)
     r = np.linalg.norm(q, axis=1)
     u = q / np.where(r == 0, 1, r)[:, None]
-    return (r >= r_lo) & (r <= r_hi) & ((-u * normals).sum(1) >= min_inward)
+    lo, hi = socket_window(r_ball)
+    sel = (r >= lo) & (r <= hi) & ((-u * normals).sum(1) >= min_inward)
+    if r_socket is not None:
+        sel &= np.abs(r - r_socket) <= SPHERE_RTOL * r_socket
+    return sel
 
 
 def polar_angle_deg(vertices, center, axis) -> np.ndarray:
@@ -874,6 +901,71 @@ def socket_target_radius(vertices, center, axis, theta_rim_deg: float, band_deg:
     return out
 
 
+SOCKET_ENLARGE_BLEND = 3.0  # enlargement falloff length in multiples of the enlargement (slope <= 0.5)
+
+
+def socket_surface(vertices, faces, center, r_socket: float, r_max: float, min_inward: float = 0.5):
+    """Mask of the vertices of a socket's concave surface, mouth included:
+    the socket sphere (``socket_vertices`` with ``r_socket`` about ``center``)
+    grown through every face that faces the centre (``-u . n >= min_inward``,
+    ``u`` from the centre to the face centroid) and lies within ``r_max``,
+    connected to it through shared vertices. A mouth bore narrower than the
+    sphere faces the centre and is taken whole, both vertex rings; an entry
+    chamfer, a flat face round the mouth or the outer wall does not face the
+    centre and stops the growth. ``faces`` must be outward oriented.
+
+    Returns (mask, cut): ``cut`` = faces that face the centre, touch the
+    surface and reach beyond ``r_max`` (the surface continues past the bound)."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    c = np.asarray(center, float)
+    seed = socket_vertices(v, vertex_normals(v, f), c, r_socket, r_socket=r_socket)
+    fn, _ = face_normals(v, f)
+    q = v[f].mean(1) - c
+    u = q / np.maximum(np.linalg.norm(q, axis=1), 1e-12)[:, None]
+    facing = (-u * fn).sum(1) >= min_inward
+    within = (np.linalg.norm(v - c, axis=1)[f] <= r_max).all(1)
+    sel = seed.copy()
+    while True:
+        grown = seed.copy()
+        grown[f[facing & within & sel[f].any(1)].ravel()] = True
+        if np.array_equal(grown, sel):
+            break
+        sel = grown
+    return sel, int((facing & ~within & sel[f].any(1)).sum())
+
+
+def socket_enlarge_target(vertices, faces, center, r_socket: float, enlarge: float, r_max: float):
+    """Target radius per vertex (NaN = leave as is) that enlarges a socket
+    radially about ``center`` by ``enlarge``: the ``socket_surface`` vertices
+    get ``r + enlarge``; around it the enlargement decays with the edge-path
+    distance ``d`` from the surface as ``enlarge * (1 - smoothstep(d / L))``,
+    ``L = SOCKET_ENLARGE_BLEND * enlarge``, so the surface joins the untouched
+    mesh (an entry chamfer, a vent) without a step. Returns (target, info) with
+    vertex counts ``surface`` and ``blend`` and the ``cut`` face count of
+    ``socket_surface``."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    surf, cut = socket_surface(v, f, center, r_socket, r_max)
+    r = np.linalg.norm(v - np.asarray(center, float), axis=1)
+    tgt = np.full(len(v), np.nan)
+    tgt[surf] = r[surf] + enlarge
+    blend = np.zeros(len(v), bool)
+    L = SOCKET_ENLARGE_BLEND * enlarge
+    if enlarge > 0 and surf.any():
+        e = unique_edges(f)
+        w = np.linalg.norm(v[e[:, 0]] - v[e[:, 1]], axis=1)
+        g = coo_matrix((np.r_[w, w], (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])),
+                       shape=(len(v), len(v))).tocsr()
+        d = dijkstra(g, directed=False, indices=np.flatnonzero(surf), min_only=True, limit=L)
+        blend = ~surf & (d < L)
+        tgt[blend] = r[blend] + enlarge * (1.0 - smoothstep(d[blend] / L))
+    return tgt, {"surface": int(surf.sum()), "blend": int(blend.sum()), "cut": cut}
+
+
 def reprofile_socket(vertices, center, r_target_fn) -> np.ndarray:
     """Move vertices radially (about ``center``) to ``r_target_fn(vertices)``;
     NaN targets leave the vertex where it is."""
@@ -893,35 +985,59 @@ def reprofile_socket(vertices, center, r_target_fn) -> np.ndarray:
 # --------------------------------------------------------------------------
 
 
-def solve_deltas(keys, equations, delta_max: float, w: float, fixed: dict | None = None):
+def solve_deltas(keys, equations, delta_max: float, w: float, band: tuple[float, float],
+                 fixed: dict | None = None):
     """Per-part retraction from joint equations ``delta_a + delta_b = rhs``.
 
-    Minimises ``sum delta^2 + w * sum residual^2`` with ``0 <= delta <= delta_max``
+    Minimises ``sum delta^2 + w * sum c(residual)`` with ``0 <= delta <= delta_max``
     over the free parts; parts in ``fixed`` keep their given value (moved to the
-    right-hand side). ``equations`` = [(a, b, rhs)]. Returns (deltas dict,
-    residuals list in equation order, residual = delta_a + delta_b - rhs).
+    right-hand side). ``equations`` = [(a, b, rhs)]. ``band = (lo, hi)``, with
+    ``0 < lo <= hi``, is the accepted residual range ``[-lo, +hi]``: ``c(r) = r^2``
+    for ``r >= 0`` and ``(hi / lo)^2 r^2`` for ``r < 0``, so ``-lo`` costs as much
+    as ``+hi`` (``lo == hi`` is the plain symmetric penalty). Returns (deltas
+    dict, residuals list in equation order, residual = delta_a + delta_b - rhs).
+
+    The piecewise penalty is solved exactly as one bounded linear least-squares
+    problem: with ``W = w (hi/lo)^2`` and a slack ``p_i >= 0`` per equation,
+    ``min_p W ((r - p)^2 + g p^2)`` with ``g = rho / (1 - rho)``,
+    ``rho = (lo/hi)^2``, equals ``W r^2`` for ``r <= 0`` and
+    ``W rho r^2 = w r^2`` for ``r > 0``.
     """
     from scipy.optimize import lsq_linear
 
+    lo, hi = (float(x) for x in band)
+    if not (0 < lo <= hi):
+        raise ValueError(f"solve_deltas: band must satisfy 0 < lo <= hi, got {band!r}")
+    rho = (lo / hi) ** 2
+    W = w / rho
     fixed = dict(fixed or {})
     free = [k for k in keys if k not in fixed]
     ix = {k: i for i, k in enumerate(free)}
+    ns = len(equations) if rho < 1 else 0  # slack per equation; none for a symmetric band
+    nf = len(free)
     rows, rhs = [], []
-    for a, b, r in equations:
-        row = np.zeros(len(free))
+    for i, (a, b, r) in enumerate(equations):
+        row = np.zeros(nf + ns)
         rr = r
         for k in (a, b):
             if k in ix:
                 row[ix[k]] += 1
             else:
                 rr -= fixed.get(k, 0.0)
-        rows.append(row * np.sqrt(w))
-        rhs.append(rr * np.sqrt(w))
-    A = np.vstack(rows + [np.eye(len(free))]) if free else np.zeros((0, 0))
-    y = np.concatenate([rhs, np.zeros(len(free))])
+        if ns:
+            row[nf + i] = -1.0
+        rows.append(row * np.sqrt(W))
+        rhs.append(rr * np.sqrt(W))
+    reg = np.zeros((nf + ns, nf + ns))
+    reg[:nf, :nf] = np.eye(nf)
+    if ns:
+        reg[nf:, nf:] = np.eye(ns) * np.sqrt(W * rho / (1 - rho))
+    A = np.vstack(rows + [reg])
+    y = np.concatenate([rhs, np.zeros(nf + ns)])
     out = dict(fixed)
     if free:
-        sol = lsq_linear(A, y, bounds=(0.0, delta_max), method="bvls", tol=1e-12)
+        upper = np.r_[np.full(nf, float(delta_max)), np.full(ns, np.inf)]
+        sol = lsq_linear(A, y, bounds=(np.zeros(nf + ns), upper), method="bvls", tol=1e-12)
         out.update({k: float(sol.x[ix[k]]) for k in free})
     res = [out.get(a, 0.0) + out.get(b, 0.0) - r for a, b, r in equations]
     return out, res
