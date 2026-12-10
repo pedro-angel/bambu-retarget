@@ -554,3 +554,215 @@ def test_plan_apply_verify_share_one_socket_selection(monkeypatch):
         calls.clear()
         call()
         assert calls  # every measurement of a socket goes through meshops.socket_vertices
+
+
+# ------------------------------------------------------------------ snap-ball bias: socket enlargement
+
+
+def revolve(profile, n_phi=96):
+    """Closed solid of revolution about z from a (rho, z) profile that starts and ends on the axis
+    (rho = 0); outward faces. Returns (vertices, faces, ring index of each vertex)."""
+    verts, rings, ring_of = [], [], []
+    for i, (rho, z) in enumerate(profile):
+        if rho == 0:
+            rings.append([len(verts)])
+            verts.append((0.0, 0.0, z))
+            ring_of.append(i)
+        else:
+            phi = np.arange(n_phi) * 2 * np.pi / n_phi
+            rings.append(list(range(len(verts), len(verts) + n_phi)))
+            verts += [(rho * np.cos(p), rho * np.sin(p), z) for p in phi]
+            ring_of += [i] * n_phi
+    faces = []
+    for r0, r1 in zip(rings[:-1], rings[1:]):
+        for k in range(n_phi):
+            k1 = (k + 1) % n_phi
+            if len(r0) == 1:
+                faces.append((r0[0], r1[k], r1[k1]))
+            elif len(r1) == 1:
+                faces.append((r0[k], r1[0], r0[k1]))
+            else:
+                faces += [(r0[k], r1[k], r1[k1]), (r0[k], r1[k1], r0[k1])]
+    v, f = np.array(verts, float), np.array(faces)
+    vol = np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]])).sum()
+    return v, (f if vol > 0 else f[:, ::-1]), np.array(ring_of)
+
+
+def snap_socket(R=10.0, rho_m=8.5, bore_to=-7.5, chamfer=1.0, n_chamfer=10, n_sphere=40):
+    """Socket part of a snap joint, mouth towards -z, socket centre at the origin: a spherical cavity
+    of radius R, entered through a cylindrical bore of radius rho_m (narrower than R: the undercut),
+    whose two vertex rings are at the sphere junction and at z = bore_to (outside the socket
+    window, like the bow of Present #1), then a 45 deg entry chamfer (n_chamfer rings), a flat
+    bottom face, an outer wall and a top. Returns (vertices, faces, ring, named ring indices)."""
+    zj = -np.sqrt(R**2 - rho_m**2)
+    bot = bore_to - chamfer
+    prof = [(0.0, 13.0), (14.0, 13.0), (14.0, bot)]
+    i_bottom_face = 2
+    prof += [(rho_m + chamfer * (1 - t), bot + chamfer * t) for t in np.linspace(0, 1, n_chamfer + 1)]
+    i_chamfer_out, i_bore_low = i_bottom_face + 1, len(prof) - 1
+    th_j = np.arccos(zj / R)  # polar angle from +z of the junction
+    prof += [(R * np.sin(t), R * np.cos(t)) for t in np.linspace(th_j, 0, n_sphere + 1)]
+    i_junction = i_bore_low + 1
+    prof[-1] = (0.0, R)
+    v, f, ring = revolve(prof)
+    return v, f, ring, {"bottom_face": i_bottom_face, "chamfer_out": i_chamfer_out, "bore_low": i_bore_low,
+                        "junction": i_junction, "sphere_end": len(prof) - 1}
+
+
+def test_socket_surface_grows_from_sphere_through_the_mouth_bore():
+    v, f, ring, ix = snap_socket()
+    c = np.zeros(3)
+    window = MO.socket_vertices(v, MO.vertex_normals(v, f), c, 10.0)
+    assert not window[ring == ix["bore_low"]].any()  # the window misses the bore's lower ring
+    surf, cut = MO.socket_surface(v, f, c, 10.0, r_max=15.0)
+    assert cut == 0
+    assert surf[(ring >= ix["junction"])].all()  # the whole sphere
+    assert surf[ring == ix["bore_low"]].all()  # both bore rings: the narrowest opening moves as a whole
+    assert not surf[ring <= ix["bore_low"] - 1].any()  # chamfer, bottom face, outer wall, top
+    surf2, cut2 = MO.socket_surface(v, f, c, 10.0, r_max=11.0)  # bound inside the bore: reported, not hidden
+    assert cut2 > 0 and not surf2[ring == ix["bore_low"]].any()
+
+
+def test_socket_enlarge_target_moves_the_surface_and_blends_along_the_chamfer():
+    v, f, ring, ix = snap_socket()
+    c = np.zeros(3)
+    r = np.linalg.norm(v, axis=1)
+    e = 0.1
+    tgt, info = MO.socket_enlarge_target(v, f, c, 10.0, e, r_max=15.0)
+    surf, _ = MO.socket_surface(v, f, c, 10.0, r_max=15.0)
+    assert np.allclose(tgt[surf], r[surf] + e, atol=1e-12)
+    assert info["surface"] == int(surf.sum()) and info["cut"] == 0
+    blend = np.isfinite(tgt) & ~surf
+    assert info["blend"] == int(blend.sum()) > 0
+    assert set(ring[blend]) <= set(range(ix["chamfer_out"], ix["bore_low"]))  # blend only on the chamfer
+    assert np.all((tgt[blend] > r[blend]) & (tgt[blend] < r[blend] + e))
+    # the blend decays with the edge-path distance from the surface and ends within BLEND x e
+    d_ring = (ix["bore_low"] - ring[blend]) * np.sqrt(2) * 1.0 / 10
+    assert d_ring.max() < MO.SOCKET_ENLARGE_BLEND * e
+    order = np.argsort(d_ring)
+    assert np.all(np.diff((tgt[blend] - r[blend])[order]) <= 1e-12)
+    untouched = ring <= ix["chamfer_out"]
+    assert np.isnan(tgt[untouched]).all()
+    out = MO.reprofile_socket(v, c, lambda x: tgt)
+    assert MO.flipped_faces(v, out, f).sum() == 0
+
+
+def snap_zone(e_final, k, tol=0.3, fall=1.0, R=10.0):
+    return {"part": "B", "kind": "reprofile", "center": np.zeros(3), "radius": R,
+            "params": {"joint": "A-B", "mode": "enlarge", "bias_final": e_final, "tol_final": tol,
+                       "falloff_final": fall, "surface_r_max_orig": R + (tol + fall) / k,
+                       "max_disp_final": FP.REPROFILE_MAX_DISP}}
+
+
+def test_apply_snap_enlarge_moves_socket_and_mouth_radially_by_the_bias():
+    import fit_apply as FAp
+
+    v, f, ring, ix = snap_socket()
+    k, e = 0.5, 0.05  # final mm per mesh unit; bias 0.05 final = 0.1 mesh units
+    out, st = FAp.apply_part(v, f, 0.0, k, {"thin_guard": 0.22, "thin_ramp": 0.05}, [snap_zone(e, k)])
+    r0, r1 = np.linalg.norm(v, axis=1), np.linalg.norm(out, axis=1)
+    surf = ring >= ix["bore_low"]
+    assert np.allclose(r1[surf] - r0[surf], e / k, atol=1e-9)
+    u0, u1 = v[surf] / r0[surf, None], out[surf] / r1[surf, None]
+    assert np.allclose(u0, u1, atol=1e-12)  # radial about the socket centre
+    assert np.array_equal(out[ring <= ix["chamfer_out"]], v[ring <= ix["chamfer_out"]])
+    assert st["flipped"] == 0 and st["limit_ok"]
+    assert st["max_disp_reprofile"] == pytest.approx(e, abs=1e-6)
+    assert st["socket_vertices_moved"] == int(np.isfinite(
+        MO.socket_enlarge_target(v, f, np.zeros(3), 10.0, e / k, r_max=10.0 + 1.3 / k)[0]).sum())
+    # the mouth opening (what the undercut is measured on) widens
+    n0, n1 = MO.vertex_normals(v, f), MO.vertex_normals(out, f)
+    rho0, _ = FP.mouth_opening(v, n0, np.zeros(3), [0, 0, -1.0], 10.0)
+    rho1, _ = FP.mouth_opening(out, n1, np.zeros(3), [0, 0, -1.0], 10.0)
+    assert rho1 - rho0 == pytest.approx(e / k * 8.5 / 10.0, abs=1e-3)  # the junction ring, at sin(theta) = 0.85
+
+
+def test_apply_snap_enlarge_cut_surface_fails_loudly():
+    import fit_apply as FAp
+
+    v, f, ring, ix = snap_socket()
+    z = snap_zone(0.05, 0.5)
+    z["params"]["surface_r_max_orig"] = 11.0  # the bore continues beyond it
+    with pytest.raises(SystemExit) as ex:
+        FAp.apply_part(v, f, 0.0, 0.5, {"thin_guard": 0.22, "thin_ramp": 0.05}, [z])
+    assert "A-B" in str(ex.value.code)
+
+
+def test_snap_bias_is_global_plus_joint_and_never_negative():
+    j = {"a": "A", "b": "B", "type": "snap_ball", "status": "verified"}
+    assert FP.snap_bias(j, {"bias": 0.0}) == 0.0
+    assert FP.snap_bias(j, {}) == 0.0
+    assert FP.snap_bias(j | {"bias": 0.02}, {"bias": 0.0}) == pytest.approx(0.02)
+    assert FP.snap_bias(j | {"bias": 0.01}, {"bias": 0.01}) == pytest.approx(0.02)
+    for jb, gb in ((-0.01, 0.0), (0.0, -0.01), (0.01, -0.02)):
+        with pytest.raises(SystemExit) as ex:
+            FP.snap_bias(j | {"bias": jb}, {"bias": gb})
+        assert "A-B" in str(ex.value.code) and "negative" in str(ex.value.code)
+    with pytest.raises(SystemExit) as ex:
+        FP.snap_bias(j | {"bias": FP.REPROFILE_MAX_DISP + 0.01}, {"bias": 0.0})
+    assert "A-B" in str(ex.value.code) and str(FP.REPROFILE_MAX_DISP) in str(ex.value.code)
+    with pytest.raises(SystemExit):
+        FP.snap_bias(j | {"bias": "0.02"}, {"bias": 0.0})
+
+
+def snap_plan_inputs():
+    v, f, ring, ix = snap_socket()
+    mesh = trimesh.Trimesh(v, f, process=False)
+    c, R = np.zeros(3), 10.0
+    prof = FP.socket_profile(mesh, c, R)
+    sock = {"center": np.zeros(3), "radius": 10.0}
+    return mesh, c, R, prof, sock
+
+
+def test_snap_zones_without_bias_are_the_two_protect_zones():
+    mesh, c, R, prof, sock = snap_plan_inputs()
+    fit = {"zone_tol": 0.3, "zone_falloff": 1.0, "bias": 0.0}
+    j = {"a": "A", "b": "B", "type": "snap_ball", "status": "verified"}
+    s = 0.5
+    undercut = R - prof["rho_mouth_orig"]
+    zones, extra = FP.snap_zones("A", "B", c, R, sock, prof, s, s, fit, j, mesh)
+    expect = [{"part": part, "kind": "protect", "center": I_r3(cc), "radius": round(rad, 4),
+               "params": {"joint": "A-B", "tol_final": 0.3, "falloff_final": 1.0,
+                          "undercut_orig": round(undercut, 4), "undercut_target_final": round(undercut * s, 4)}}
+              for part, cc, rad in (("A", c, R), ("B", sock["center"], sock["radius"]))]
+    assert zones == expect and extra == {}
+
+
+def I_r3(a):
+    return [round(float(x), 4) for x in np.asarray(a).ravel()]
+
+
+def test_snap_zones_with_bias_enlarge_the_socket_and_predict_the_undercut():
+    mesh, c, R, prof, sock = snap_plan_inputs()
+    fit = {"zone_tol": 0.3, "zone_falloff": 1.0, "bias": 0.0}
+    j = {"a": "A", "b": "B", "type": "snap_ball", "status": "verified", "bias": 0.05}
+    s = 0.5
+    zones, extra = FP.snap_zones("A", "B", c, R, sock, prof, s, s, fit, j, mesh)
+    assert [z["kind"] for z in zones] == ["protect", "reprofile"]
+    assert zones[0]["part"] == "A"  # the ball is not changed
+    p = zones[1]["params"]
+    assert zones[1]["part"] == "B" and p["mode"] == "enlarge" and p["bias_final"] == 0.05
+    assert p["max_disp_final"] == FP.REPROFILE_MAX_DISP
+    assert p["surface_r_max_orig"] == pytest.approx(10.0 + 1.3 / s, abs=1e-4)
+    scaled = round((R - prof["rho_mouth_orig"]) * s, 4)
+    assert p["undercut_scaled_final"] == scaled
+    # the junction ring moves out by 0.1 x sin(theta) = 0.085 mesh units: undercut -0.0425 final
+    assert p["undercut_target_final"] == pytest.approx(scaled - 0.05 * 0.85, abs=5e-4)
+    assert extra == {"bias_final": 0.05, "undercut_scaled_final": scaled, "undercut_predicted_final": p["undercut_target_final"]}
+    assert p["n_vertices_surface"] > 0
+
+
+def test_snap_zones_fail_loudly_when_the_bias_does_not_reach_the_mouth(monkeypatch):
+    mesh, c, R, prof, sock = snap_plan_inputs()
+    fit = {"zone_tol": 0.3, "zone_falloff": 1.0, "bias": 0.0}
+    j = {"a": "A", "b": "B", "type": "snap_ball", "status": "verified", "bias": 0.05}
+    real = MO.socket_surface
+
+    def sphere_only(v, f, center, r_socket, r_max, min_inward=0.5):
+        surf, cut = real(v, f, center, r_socket, r_max, min_inward)
+        return surf & (v[:, 2] > -5.0), cut  # drop the bore
+
+    monkeypatch.setattr(MO, "socket_surface", sphere_only)
+    with pytest.raises(SystemExit) as ex:
+        FP.snap_zones("A", "B", c, R, sock, prof, 0.5, 0.5, fit, j, mesh)
+    assert "A-B" in str(ex.value.code) and "mouth" in str(ex.value.code)

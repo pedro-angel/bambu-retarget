@@ -17,6 +17,9 @@ uses; callers convert final millimetres to mesh units before calling.
                        to 0 over ``falloff`` beyond it.
 * ``socket_target_radius`` / ``reprofile_socket`` - radial re-profiling of a
                        spherical socket with an untouched mouth band.
+* ``socket_surface`` / ``socket_enlarge_target`` - a socket's concave surface
+                       with its mouth, and its radial enlargement with a
+                       falloff over the edge-path distance.
 * ``solve_deltas``   - bounded least squares for per-part retraction.
 """
 
@@ -896,6 +899,71 @@ def socket_target_radius(vertices, center, axis, theta_rim_deg: float, band_deg:
     out = base + b * (target - base)
     out[th < theta_rim_deg] = np.nan
     return out
+
+
+SOCKET_ENLARGE_BLEND = 3.0  # enlargement falloff length in multiples of the enlargement (slope <= 0.5)
+
+
+def socket_surface(vertices, faces, center, r_socket: float, r_max: float, min_inward: float = 0.5):
+    """Mask of the vertices of a socket's concave surface, mouth included:
+    the socket sphere (``socket_vertices`` with ``r_socket`` about ``center``)
+    grown through every face that faces the centre (``-u . n >= min_inward``,
+    ``u`` from the centre to the face centroid) and lies within ``r_max``,
+    connected to it through shared vertices. A mouth bore narrower than the
+    sphere faces the centre and is taken whole, both vertex rings; an entry
+    chamfer, a flat face round the mouth or the outer wall does not face the
+    centre and stops the growth. ``faces`` must be outward oriented.
+
+    Returns (mask, cut): ``cut`` = faces that face the centre, touch the
+    surface and reach beyond ``r_max`` (the surface continues past the bound)."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    c = np.asarray(center, float)
+    seed = socket_vertices(v, vertex_normals(v, f), c, r_socket, r_socket=r_socket)
+    fn, _ = face_normals(v, f)
+    q = v[f].mean(1) - c
+    u = q / np.maximum(np.linalg.norm(q, axis=1), 1e-12)[:, None]
+    facing = (-u * fn).sum(1) >= min_inward
+    within = (np.linalg.norm(v - c, axis=1)[f] <= r_max).all(1)
+    sel = seed.copy()
+    while True:
+        grown = seed.copy()
+        grown[f[facing & within & sel[f].any(1)].ravel()] = True
+        if np.array_equal(grown, sel):
+            break
+        sel = grown
+    return sel, int((facing & ~within & sel[f].any(1)).sum())
+
+
+def socket_enlarge_target(vertices, faces, center, r_socket: float, enlarge: float, r_max: float):
+    """Target radius per vertex (NaN = leave as is) that enlarges a socket
+    radially about ``center`` by ``enlarge``: the ``socket_surface`` vertices
+    get ``r + enlarge``; around it the enlargement decays with the edge-path
+    distance ``d`` from the surface as ``enlarge * (1 - smoothstep(d / L))``,
+    ``L = SOCKET_ENLARGE_BLEND * enlarge``, so the surface joins the untouched
+    mesh (an entry chamfer, a vent) without a step. Returns (target, info) with
+    vertex counts ``surface`` and ``blend`` and the ``cut`` face count of
+    ``socket_surface``."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    surf, cut = socket_surface(v, f, center, r_socket, r_max)
+    r = np.linalg.norm(v - np.asarray(center, float), axis=1)
+    tgt = np.full(len(v), np.nan)
+    tgt[surf] = r[surf] + enlarge
+    blend = np.zeros(len(v), bool)
+    L = SOCKET_ENLARGE_BLEND * enlarge
+    if enlarge > 0 and surf.any():
+        e = unique_edges(f)
+        w = np.linalg.norm(v[e[:, 0]] - v[e[:, 1]], axis=1)
+        g = coo_matrix((np.r_[w, w], (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])),
+                       shape=(len(v), len(v))).tocsr()
+        d = dijkstra(g, directed=False, indices=np.flatnonzero(surf), min_only=True, limit=L)
+        blend = ~surf & (d < L)
+        tgt[blend] = r[blend] + enlarge * (1.0 - smoothstep(d[blend] / L))
+    return tgt, {"surface": int(surf.sum()), "blend": int(blend.sum()), "cut": cut}
 
 
 def reprofile_socket(vertices, center, r_target_fn) -> np.ndarray:

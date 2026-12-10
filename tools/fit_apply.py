@@ -21,7 +21,11 @@ where ``guard`` is 0 below ``thin_guard + 2 delta`` (smooth over ``thin_ramp``)
 and each protect / reprofile zone is a solid ball ``radius + zone_tol`` with a
 ``zone_falloff`` transition. Vertices on the socket sphere of a reprofile zone
 (``meshops.socket_vertices`` with the socket radius) are then moved radially to
-the plan's targets; other surface in the socket window keeps its scaled shape. Final-mm lengths become mesh units by dividing
+the plan's targets; other surface in the socket window keeps its scaled shape.
+A reprofile zone with ``mode = "enlarge"`` (snap-ball bias) instead moves the
+socket surface with its mouth (``meshops.socket_surface``) radially about the
+socket centre by ``bias_final``, with the ``meshops.socket_enlarge_target``
+falloff, added to the retraction. Final-mm lengths become mesh units by dividing
 by ``s`` and the part's own uniform transform scale.
 """
 
@@ -38,7 +42,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inspect_3mf as I  # noqa: E402
 import meshops as MO  # noqa: E402
-from fit_plan import check_component_scale, load_inputs, rigid_scale  # noqa: E402
+from fit_plan import REPROFILE_MAX_DISP, check_component_scale, load_inputs, rigid_scale  # noqa: E402
 
 
 def die(msg: str):
@@ -73,6 +77,18 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
         if z["kind"] != "reprofile":
             continue
         p = z["params"]
+        if p.get("mode") == "enlarge":
+            # snap-ball bias: the socket surface with its mouth moves radially by the bias, added to the
+            # retraction (zero inside radius + tol, where the surface lies unless it continues outward)
+            tgt, info = MO.socket_enlarge_target(vm, fo, z["center"], z["radius"], p["bias_final"] / k,
+                                                 p["surface_r_max_orig"])
+            if info["cut"]:
+                die(f"enlarge zone {p['joint']}: the socket surface continues beyond the zone "
+                    f"(radius {p['surface_r_max_orig']} mesh units)")
+            ok = np.isfinite(tgt)
+            v1[ok] += MO.reprofile_socket(vm[ok], z["center"], lambda _: tgt[ok]) - vm[ok]
+            socket_moved |= ok & (np.abs(tgt - np.linalg.norm(vm - z["center"], axis=1)) > 1e-12)
+            continue
         if p.get("socket_r_interior_orig") is None:
             die(f"reprofile zone {p.get('joint')}: fit_plan.json has no socket_r_interior_orig (re-run fit_plan)")
         # only the socket sphere moves (meshops.socket_vertices with r_socket)
@@ -96,9 +112,9 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
     st = {"delta": delta, "max_disp": round(float(disp.max(initial=0)), 5),
           "max_disp_outside_reprofile": round(float(disp[outside].max(initial=0)), 5),
           "max_disp_reprofile": round(float(disp[in_reprofile].max(initial=0)), 5),
-          "limit": limit, "limit_reprofile": 0.35,
+          "limit": limit, "limit_reprofile": REPROFILE_MAX_DISP,
           "limit_ok": bool(disp[outside].max(initial=0) <= limit + 1e-9
-                           and disp[in_reprofile].max(initial=0) <= 0.35 + 1e-9),
+                           and disp[in_reprofile].max(initial=0) <= REPROFILE_MAX_DISP + 1e-9),
           "flipped": flipped, "inverted": flipped,
           "retract_faces_fixed": rinfo["faces_fixed"], "retract_flip_rounds": rinfo["flip_rounds"],
           "retract_capped_vertices": rinfo["capped"],
@@ -136,7 +152,7 @@ def thicken_part(verts, faces, th: dict, k: float):
     limit = float(th["max"])
     st = {"delta": 0.0, "thicken": th, "max_disp": round(float(disp.max(initial=0)), 5),
           "max_disp_outside_reprofile": round(float(disp.max(initial=0)), 5), "max_disp_reprofile": 0.0,
-          "limit": limit, "limit_reprofile": 0.35, "limit_ok": bool(disp.max(initial=0) <= limit + 1e-9),
+          "limit": limit, "limit_reprofile": REPROFILE_MAX_DISP, "limit_ok": bool(disp.max(initial=0) <= limit + 1e-9),
           "thickened_fraction": round(info["thickened_fraction"], 5),
           "growth_reduced_vertices": info["clearance_limited"],
           "fold_rounds": info["fold_rounds"], "folded_vertices": info["folded_vertices"],
