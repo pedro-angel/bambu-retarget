@@ -98,8 +98,8 @@ def declare_overrides(sliced: Path, keys: list[str], filament_keys: dict[int, di
         for slot, kv in filament_keys.items():
             bad = {k: got for k, v in kv.items() if (got := filament_slot_value(cfg, k, slot)) != v}
             if bad:
-                raise JobError(f"{sliced.name}: filament {slot} override not stored as one value per filament "
-                               f"(project holds {bad}, job {kv})")
+                raise JobError(f"{sliced.name}: filament {slot} override values not found at the slot's position of the "
+                               f"per-filament values (project holds {bad}, job {kv})")
     listed = sorted(set(k for k in (diff[0] or "").split(";") if k) | set(keys))
     diff[0] = ";".join(listed)
     for slot, kv in filament_keys.items():
