@@ -17,7 +17,18 @@ tools can add their own (e.g. ``[fit]``)::
     [plate]      size, margin, placement = "perimeter", order = "height" | [ids], rotate_z = {}
     [printer]    machine, process, filaments = [...], profiles_dir, cli
     [printer.process_overrides]           # string values, applied over the process preset
+    [printer.filament_overrides.<slot>]   # per filament slot (1-based index into [printer] filaments)
+    slow_down_layer_time = "12"           # string or number, applied over that slot's filament preset
     [expect]     printer_model, layer_height, filaments = [...]
+
+Filament overrides: one table per slot, e.g. ``[printer.filament_overrides.3]``. A
+key must be a setting of that slot's flattened filament preset holding one value
+(preset identity keys such as ``name`` or ``compatible_printers`` are not
+settings); a process or machine key, an unknown key, a slot outside
+``1..len(filaments)`` or a value that is not a string or a number exits 1. The
+sliced project stores one value per filament (``filament_settings_id`` order) and
+lists the keys in ``different_settings_to_system[slot]``; that list is
+``[process, filament 1 .. filament N, printer]`` (BambuStudio.cpp, PresetBundle.cpp).
 """
 
 from __future__ import annotations
@@ -191,6 +202,80 @@ def effective_process(job: Job, project_settings: dict) -> tuple[dict, dict]:
         proc[k] = v if isinstance(v, (str, list)) else str(v)
         applied[k] = {"value": proc[k], "from": "job"}
     return proc, applied
+
+
+# Keys of a flattened filament preset that name or select the preset rather than set it.
+FILAMENT_IDENTITY_KEYS = frozenset({
+    "name", "type", "from", "instantiation", "setting_id", "filament_id", "inherits", "include",
+    "filament_settings_id", "compatible_printers", "compatible_printers_condition",
+    "compatible_prints", "compatible_prints_condition",
+})
+
+
+def filament_overrides(job: Job) -> dict[int, dict[str, str]]:
+    """``[printer.filament_overrides.<slot>]`` validated: {slot (1-based): {key: string value}}."""
+    raw = job.printer.get("filament_overrides", {})
+    n = len(job.printer.get("filaments") or [])
+    if not isinstance(raw, dict):
+        raise JobError(f"[printer.filament_overrides] must be a table of slot tables, got {raw!r}")
+    out = {}
+    for s, table in raw.items():
+        if not (s.isdigit() and 1 <= int(s) <= n):
+            raise JobError(f"[printer.filament_overrides.{s}]: no filament slot {s}; "
+                           f"[printer] filaments has slots 1..{n}")
+        if not isinstance(table, dict):
+            raise JobError(f"[printer.filament_overrides]: slot {s} must be a table of keys, got {table!r}")
+        vals = {}
+        for k, v in table.items():
+            if isinstance(v, bool) or not isinstance(v, (str, int, float)):
+                raise JobError(f"[printer.filament_overrides.{s}] {k}: value must be a string or a number, got {v!r}")
+            vals[k] = v if isinstance(v, str) else str(v)
+        out[int(s)] = vals
+    return dict(sorted(out.items()))
+
+
+def effective_filament(job: Job, slot: int, process: dict, machine: dict) -> tuple[dict, dict]:
+    """Flattened filament preset of ``slot`` + the job's overrides for that slot.
+
+    ``process`` and ``machine`` (flattened presets) only name the kind of a key
+    that is not a filament setting. Returns (preset, applied) where applied maps
+    every overridden key to {"value", "from": "job"}; a vector key gets a
+    one-element list, as in the preset.
+    """
+    names = job.printer.get("filaments") or []
+    name = names[slot - 1]
+    flat = flatten_preset(job.profiles_dir, "filament", name)
+    applied = {}
+    for k, v in filament_overrides(job).get(slot, {}).items():
+        where = f"[printer.filament_overrides.{slot}] {k}"
+        if k in FILAMENT_IDENTITY_KEYS:
+            raise JobError(f"{where}: not a filament setting (preset identity key)")
+        if k not in flat:
+            kind = "process" if k in process else "machine" if k in machine else None
+            if kind:
+                raise JobError(f"{where}: not a filament setting ({kind} key)")
+            raise JobError(f"{where}: unknown filament key (not in flattened preset {name!r})")
+        cur = flat[k]
+        if isinstance(cur, list):
+            if len(cur) != 1:
+                raise JobError(f"{where}: preset {name!r} holds {len(cur)} values; only single-valued keys can be overridden")
+            flat[k] = [v]
+        else:
+            flat[k] = v
+        applied[k] = {"value": v, "from": "job"}
+    return flat, applied
+
+
+def filament_slot_value(project_settings: dict, key: str, slot: int):
+    """Value of a per-filament ``key`` for 1-based ``slot`` in a sliced project's
+    settings, or None unless the project holds one value per filament (the
+    length of ``filament_settings_id``), as the CLI writes for single-variant
+    filament presets."""
+    n = len(project_settings.get("filament_settings_id") or [])
+    v = project_settings.get(key)
+    if not isinstance(v, list) or len(v) != n or not 1 <= slot <= n:
+        return None
+    return v[slot - 1]
 
 
 def num(v) -> float:

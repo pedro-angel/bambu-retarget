@@ -15,6 +15,17 @@ flattened presets under ``slice/presets/``.
 * Process overrides: the author's own changes, taken from the SOURCE project
   (keys in ``different_settings_to_system[0]`` with their source values), then the
   job's ``[printer.process_overrides]`` (these win).
+* Filament overrides: the job's ``[printer.filament_overrides.<slot>]`` are written
+  into that slot's flattened preset (``presets/filament_<slot>.json``, passed to
+  ``--load-filaments`` in slot order); the CLI stores one value per filament in
+  the project. Keys are checked before the CLI runs (bambu_job.effective_filament).
+* GUI declaration: the GUI loads the named system presets and re-applies only the
+  keys listed in ``different_settings_to_system`` = [process, filament 1 ..
+  filament N, printer] (BambuStudio.cpp filament remap: "Layout: [process,
+  fila1..filaN, printer]"; PresetBundle.cpp load_config_file_config reads
+  filament i from entry i+1; the CLI's --load-filaments writes entry
+  filament_index, 1-based). ``declare_overrides`` lists process keys in entry 0
+  and each slot's filament keys in entry ``slot``.
 * Colours: the CLI keeps the project's ``filament_colour``; retarget_3mf.py writes
   the job colours there. Its log line "no filament colors found in projects" only
   means the flush matrix was not recomputed (BambuStudio.cpp: it is the else
@@ -34,7 +45,8 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bambu_job import Job, JobError, effective_process, flatten_preset, machine_preset, write_json  # noqa: E402
+from bambu_job import (Job, JobError, effective_filament, effective_process, filament_slot_value,  # noqa: E402
+                       machine_preset, write_json)
 
 CLI_TIMEOUT_S = 1800
 
@@ -58,13 +70,16 @@ def gcode_config_value(gcode: Path, key: str) -> str | None:
     return None
 
 
-def declare_overrides(sliced: Path, keys: list[str]) -> list[str]:
-    """List `keys` in the project's ``different_settings_to_system[0]``.
+def declare_overrides(sliced: Path, keys: list[str], filament_keys: dict[int, dict[str, str]] | None = None) -> list[str]:
+    """List `keys` in the project's ``different_settings_to_system[0]`` and each
+    slot's keys of ``filament_keys`` ({slot: {key: value}}) in entry ``slot``.
 
-    The BambuStudio GUI loads the named system process preset and re-applies only
-    the keys listed there; the CLI exports the values but not the list, so the GUI
-    would drop every override (observed: enable_support shown off). Rewrites the
-    archive in place and returns the list written.
+    The BambuStudio GUI loads the named system presets and re-applies only the
+    keys listed there; the CLI exports the values but not the list, so the GUI
+    would drop every override (observed: enable_support shown off). A filament key
+    must hold ``value`` for its slot in the project (one value per filament) and
+    the list must have 1 + filaments + 1 entries. Rewrites the archive in place and
+    returns the process list written.
     """
     name = "Metadata/project_settings.config"
     with zipfile.ZipFile(sliced) as z:
@@ -74,8 +89,21 @@ def declare_overrides(sliced: Path, keys: list[str]) -> list[str]:
     if missing:
         raise JobError(f"{sliced.name}: overridden keys absent from project settings: {missing}")
     diff = list(cfg.get("different_settings_to_system") or [""])
+    filament_keys = filament_keys or {}
+    if filament_keys:
+        n = len(cfg.get("filament_settings_id") or [])
+        if len(diff) != n + 2:
+            raise JobError(f"{sliced.name}: different_settings_to_system has {len(diff)} entries, "
+                           f"expected {n + 2} (process, {n} filaments, printer)")
+        for slot, kv in filament_keys.items():
+            bad = {k: got for k, v in kv.items() if (got := filament_slot_value(cfg, k, slot)) != v}
+            if bad:
+                raise JobError(f"{sliced.name}: filament {slot} override not stored as one value per filament "
+                               f"(project holds {bad}, job {kv})")
     listed = sorted(set(k for k in (diff[0] or "").split(";") if k) | set(keys))
     diff[0] = ";".join(listed)
+    for slot, kv in filament_keys.items():
+        diff[slot] = ";".join(sorted(set(k for k in (diff[slot] or "").split(";") if k) | set(kv)))
     cfg["different_settings_to_system"] = diff
     tmp = sliced.with_suffix(".tmp")
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zo:
@@ -106,11 +134,14 @@ def slice_job(job: Job) -> dict:
     mpath, ppath = presets / "machine.json", presets / "process.json"
     write_json(mpath, mach)
     write_json(ppath, proc)
-    fpaths = []
-    for i, name in enumerate(fil_names, 1):
+    fpaths, fil_applied = [], {}
+    for i in range(1, len(fil_names) + 1):
         p = presets / f"filament_{i}.json"
-        write_json(p, flatten_preset(job.profiles_dir, "filament", name))
+        flat, fa = effective_filament(job, i, proc, mach)
+        write_json(p, flat)
         fpaths.append(p)
+        if fa:
+            fil_applied[i] = fa
 
     sliced = out / "sliced.3mf"
     log = out / "log.txt"
@@ -146,12 +177,18 @@ def slice_job(job: Job) -> dict:
     if exp is not None and (lh is None or abs(float(lh) - float(exp)) > 1e-6):
         raise JobError(f"G-code layer_height {lh} != expected {exp}")
 
-    declared = declare_overrides(sliced, list(applied))
+    declared = declare_overrides(sliced, list(applied),
+                                 {i: {k: v["value"] for k, v in fa.items()} for i, fa in fil_applied.items()})
 
     summary = {"cmd": cmd, "declared_overrides": declared, "exit": rc, "return_code": result.get("return_code"),
                "layer_height": float(lh) if lh else None, "process_overrides": applied,
                "presets": {"machine": job.printer.get("machine"), "process": job.printer.get("process"),
                            "filaments": fil_names}}
+    if fil_applied:  # absent without the table, so such a job writes what it wrote before
+        with zipfile.ZipFile(sliced) as z:
+            diff = json.loads(z.read("Metadata/project_settings.config"))["different_settings_to_system"]
+        summary["filament_overrides"] = {str(i): fa for i, fa in fil_applied.items()}
+        summary["declared_filament_overrides"] = {str(i): diff[i].split(";") for i in fil_applied}
     write_json(out / "slice.json", summary)
     return summary
 
@@ -166,6 +203,9 @@ def main(argv=None):
     print(f"sliced {job.slice_dir / 'sliced.3mf'}  layer_height {s['layer_height']}")
     for k, v in s["process_overrides"].items():
         print(f"  override {k} = {v['value']!r} ({v['from']})")
+    for slot, fa in s.get("filament_overrides", {}).items():
+        for k, v in fa.items():
+            print(f"  override filament {slot} {k} = {v['value']!r} ({v['from']})")
 
 
 if __name__ == "__main__":

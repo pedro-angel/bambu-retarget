@@ -1,5 +1,12 @@
 # Example job (the first figure processed). Edit name, source, [output], [filaments], [expect].
 
+# Per-filament-slot overrides (optional), applied over that slot's filament preset and declared
+# for the GUI in different_settings_to_system[slot]. Slot = 1-based index into [printer] filaments.
+# Only keys of the filament preset; a process/machine key, an unknown key or a missing slot exits 1.
+# [printer.filament_overrides.3]
+# slow_down_layer_time = "12"    # s: a layer must take at least this long; below it the printer slows down
+# slow_down_min_speed = "10"     # mm/s: floor of that slow-down
+
 # Owner decisions, read by the gate. Add them only when the owner states them.
 # [[exceptions]]                 # a red row the owner accepted; the threshold does not change
 # group = "zona fina"            # "grupo" and "comprobación" of the row in the report

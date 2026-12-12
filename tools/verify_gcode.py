@@ -41,6 +41,11 @@ What is counted:
 * Reload: the sliced and the retargeted 3MF are loaded by the CLI and re-exported
   (``--info --export-3mf``, no slicing); the re-exported project must have one
   plate and the expected number of filaments.
+* Overrides declared for the GUI: every key of ``slice.json`` ``process_overrides``
+  is listed in ``different_settings_to_system[0]`` with its value in the project;
+  every key of ``filament_overrides`` (per slot) is listed in entry ``slot`` of
+  that list ([process, filament 1 .. N, printer]) with its value at the slot's
+  position of the per-filament vector. Measured = the keys that are not.
 * Slicer warnings: result.json ``warning_message`` and ``[warning]``/``[error]``
   log lines; critical = error level or text about collision, too close/tall,
   empty layer, floating, outside the plate.
@@ -58,7 +63,7 @@ from pathlib import Path
 import defusedxml.ElementTree as DET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bambu_job import Job, JobError, sliced_object_ids, write_json  # noqa: E402
+from bambu_job import Job, JobError, filament_slot_value, sliced_object_ids, write_json  # noqa: E402
 
 M620 = re.compile(r"^M620 S(\d+)A\b")
 START = re.compile(r"^; start printing object, unique label id: (\d+)")
@@ -242,6 +247,27 @@ def reload_3mf(cli: str, path: Path, outdir: Path, n_filaments: int) -> dict:
     return {"file": str(path), "exit": rc, "return_code": code, **counts, "expected_filaments": n_filaments, "ok": ok}
 
 
+def undeclared_overrides(proj: dict, summary: dict | None) -> list[str] | None:
+    """Overrides of ``slice.json`` (``summary``) that the GUI would drop: a process
+    key not listed in ``different_settings_to_system[0]`` or whose project value
+    differs; a filament key (``"filament <slot>: <key>"``) not listed in entry
+    ``slot`` of that list ([process, filament 1 .. N, printer]) or whose value for
+    the slot differs. None without a summary."""
+    if summary is None:
+        return None
+    diff = proj.get("different_settings_to_system") or [""]
+    listed = set((diff[0] or "").split(";"))
+    out = sorted(k for k, v in summary.get("process_overrides", {}).items()
+                 if k not in listed or proj.get(k) != v["value"])
+    n = len(proj.get("filament_settings_id") or [])
+    for slot, kv in summary.get("filament_overrides", {}).items():
+        s = int(slot)
+        fl = set((diff[s] or "").split(";")) if len(diff) == n + 2 and 1 <= s <= n else set()
+        out += [f"filament {s}: {k}" for k, v in kv.items()
+                if k not in fl or filament_slot_value(proj, k, s) != v["value"]]
+    return out
+
+
 def verify(job: Job, reload: bool = True) -> dict:
     sd = job.slice_dir
     gcode, sliced, res_p = sd / "plate_1.gcode", sd / "sliced.3mf", sd / "result.json"
@@ -291,11 +317,9 @@ def verify(job: Job, reload: bool = True) -> dict:
     checks.append(_chk("print_sequence", proj.get("print_sequence") == "by object",
                        {"project": proj.get("print_sequence"), "plate": ps}, "by object"))
     sj = sd / "slice.json"
-    applied = json.loads(sj.read_text()).get("process_overrides", {}) if sj.is_file() else None
-    listed = set(((proj.get("different_settings_to_system") or [""])[0] or "").split(";"))
-    undeclared = None if applied is None else sorted(
-        k for k, v in applied.items() if k not in listed or proj.get(k) != v["value"])
-    # The GUI re-applies only the keys listed in different_settings_to_system[0].
+    summary = json.loads(sj.read_text()) if sj.is_file() else None
+    applied = None if summary is None else summary.get("process_overrides", {})
+    undeclared = undeclared_overrides(proj, summary)
     checks.append(_chk("overrides_declared_for_gui", undeclared == [] and bool(applied), undeclared, []))
     checks.append(_chk("slicer_return_code", result.get("return_code") == 0, result.get("return_code"), 0))
     log_text = (sd / "log.txt").read_text(errors="replace") if (sd / "log.txt").is_file() else ""
