@@ -828,21 +828,38 @@ def groove_decl(**kw):
 def test_groove_zone_from_declaration(strap):
     v, f = strap()
     asm = {"B": trimesh.Trimesh(v, f, process=False)}
-    (z,) = FP.groove_zones([groove_decl()], asm, 1.0, {"B": 1.0})
+    (z,) = FP.groove_zones([groove_decl()], asm, 1.0, {"B": 1.0}, {"B": 0.0})
     assert z["part"] == "B" and z["kind"] == "reprofile" and "radius" not in z
     assert z["center"] == [0.0, -1.1, 0.0]
     p = z["params"]
     assert p["mode"] == "groove" and p["joint"] == "B groove"
     assert p["along"] == [1.0, 0.0, 0.0] and p["outward"] == [0.0, -1.0, 0.0]
     assert p["half_extents_orig"] == [3.4, 0.9, 0.8] and p["depth_target_final"] == 0.9
-    assert p["max_disp_final"] == FP.REPROFILE_MAX_DISP
+    # the groove's own bound (owner decision 2026-12-13): the floor moves out by at most its deepest column's
+    # depth minus the target; the window's displacement bound adds the part's retraction limit max(2 delta, 0.01)
+    assert p["fill_bound_final"] == pytest.approx(1.15 - 0.9, abs=0.005)
+    assert p["max_disp_final"] == pytest.approx(p["fill_bound_final"] + 0.01, abs=1e-9)
     assert p["depth_scaled_final"]["median"] == pytest.approx(1.15, abs=0.005)
     assert p["thickness_min_scaled_final"] == pytest.approx(0.55, abs=0.005)
     assert p["fill_max_final"] == pytest.approx(0.25, abs=0.005)
     # lengths of the declaration are original mm; depth and fill are final mm
-    p2 = FP.groove_zones([groove_decl(depth=0.4)], asm, 0.5, {"B": 1.0})[0]["params"]
+    p2 = FP.groove_zones([groove_decl(depth=0.4)], asm, 0.5, {"B": 1.0}, {"B": 0.02})[0]["params"]
     assert p2["depth_scaled_final"]["median"] == pytest.approx(0.575, abs=0.003)
     assert p2["fill_max_final"] == pytest.approx(0.175, abs=0.003)
+    assert p2["fill_bound_final"] == pytest.approx(0.175, abs=0.003)
+    assert p2["max_disp_final"] == pytest.approx(p2["fill_bound_final"] + 0.04, abs=1e-9)
+
+
+def test_groove_zone_is_not_held_to_the_socket_limit(strap):
+    # a fill of 1.15 - 0.5 = 0.65 exceeds the 0.35 re-profile limit of eye and snap sockets; a groove zone is
+    # bounded by its own depth minus the target instead
+    v, f = strap()
+    asm = {"B": trimesh.Trimesh(v, f, process=False)}
+    (z,) = FP.groove_zones([groove_decl(depth=0.5)], asm, 1.0, {"B": 1.0}, {"B": 0.0})
+    p = z["params"]
+    assert p["fill_max_final"] == pytest.approx(0.65, abs=0.005) and p["fill_max_final"] > FP.REPROFILE_MAX_DISP
+    assert p["fill_max_final"] <= p["fill_bound_final"] + 1e-9
+    assert p["fill_bound_final"] == pytest.approx(0.65, abs=0.005)
 
 
 @pytest.mark.parametrize("decl, match", [
@@ -854,13 +871,16 @@ def test_groove_zone_from_declaration(strap):
     (groove_decl(depth="0.5"), "depth"),
     (groove_decl(center_orig=[0.0, 1.0]), "center_orig"),
     (groove_decl(half_extents_orig=[2.0, 0.9, 0.8]), "beyond"),
-    (groove_decl(depth=0.5), "0.650 .*limit 0.35"),     # fill 1.15 - 0.5 = 0.65 > REPROFILE_MAX_DISP
+    (groove_decl(depth=-0.1), "depth must be a positive"),  # past flush: the fill would stand out of the face
+    (groove_decl(depth=0.0), "depth must be a positive"),   # flush: no groove left
+    (groove_decl(depth=1.2), "already at most 1.2 deep"),   # deeper than the groove: nothing to fill
+    (groove_decl(depth=1.15 + 1e-6), "already"),             # as deep as its deepest column
 ])
 def test_groove_zone_rejects(strap, decl, match):
     v, f = strap()
     asm = {"B": trimesh.Trimesh(v, f, process=False)}
     with pytest.raises(SystemExit) as ex:
-        FP.groove_zones([decl], asm, 1.0, {"B": 1.0})
+        FP.groove_zones([decl], asm, 1.0, {"B": 1.0}, {"B": 0.0})
     msg = str(ex.value.code)
     assert msg.startswith("fit_plan: ") and "\n" not in msg
     assert __import__("re").search(match, msg), msg
@@ -875,7 +895,7 @@ def test_apply_part_groove_adds_to_the_retraction_and_nothing_else(strap):
     asm_v = trimesh.transform_points(v, rot)          # the declaration and the plan's zone are in the assembled pose
     decl = groove_decl(center_orig=trimesh.transform_points([GROOVE["center"]], rot)[0].tolist(),
                        along=(rot[:3, :3] @ GROOVE["along"]).tolist(), outward=(rot[:3, :3] @ OUT).tolist())
-    (z,) = FP.groove_zones([decl], {"B": trimesh.Trimesh(asm_v, f, process=False)}, 1.0, {"B": 1.0})
+    (z,) = FP.groove_zones([decl], {"B": trimesh.Trimesh(asm_v, f, process=False)}, 1.0, {"B": 1.0}, {"B": 0.01})
     zr = FAp.zones_raw([z], rot)
     assert np.allclose(zr[0]["center"], [0.0, -1.1, 0.0]) and np.allclose(zr[0]["outward"], OUT)
     fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
@@ -891,3 +911,38 @@ def test_apply_part_groove_adds_to_the_retraction_and_nothing_else(strap):
     g = st["groove"]["B groove"]
     assert g["moved"] > 0 and g["new_crossings"] == 0
     assert g["fill_max"] == pytest.approx(0.25, abs=0.005)
+
+
+def test_apply_part_groove_fill_above_the_socket_limit_within_its_own_bound(strap):
+    import fit_apply as FAp
+
+    v, f = strap()
+    (z,) = FP.groove_zones([groove_decl(depth=0.5)], {"B": trimesh.Trimesh(v, f, process=False)}, 1.0, {"B": 1.0},
+                           {"B": 0.01})
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    out, st = FAp.apply_part(v, f, 0.01, 1.0, fit, FAp.zones_raw([z], np.eye(4)))
+    assert st["flipped"] == 0 and st["groove"]["B groove"]["new_crossings"] == 0
+    assert st["max_disp_reprofile"] > FP.REPROFILE_MAX_DISP and st["limit_ok"]
+    assert st["limit_reprofile"] == z["params"]["max_disp_final"]
+    pr = MO.groove_profile(out, f, step=0.02, **GROOVE)
+    assert pr["depth_median"] == pytest.approx(0.5, abs=0.005)
+
+
+def test_apply_part_holds_each_zone_to_its_own_bound(strap):
+    import fit_apply as FAp
+
+    v, f = strap()
+    (z,) = FP.groove_zones([groove_decl(depth=0.5)], {"B": trimesh.Trimesh(v, f, process=False)}, 1.0, {"B": 1.0},
+                           {"B": 0.01})
+    z["params"]["max_disp_final"] = 0.6         # below the fill of 0.65
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    _, st = FAp.apply_part(v, f, 0.01, 1.0, fit, FAp.zones_raw([z], np.eye(4)))
+    assert not st["limit_ok"] and st["limit_reprofile"] == 0.6
+
+
+def test_apply_part_reprofile_limit_without_zones_is_the_socket_limit(strap):
+    import fit_apply as FAp
+
+    v, f = strap()
+    _, st = FAp.apply_part(v, f, 0.01, 1.0, {"thin_guard": 0.22, "thin_ramp": 0.05}, [])
+    assert st["limit_reprofile"] == FP.REPROFILE_MAX_DISP

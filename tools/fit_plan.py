@@ -21,7 +21,13 @@ A verified snap_ball joint with total ``bias`` > 0 (fit.toml plus joint) gets an
 enlarge zone on its socket (``snap_zones``); with bias 0 both sides are protected.
 Each ``[[fit.groove]]`` table of fit.toml becomes a ``reprofile`` zone with
 ``mode = "groove"`` (``groove_zones``): the groove inside the declared window is
-made ``depth`` deep by adding material on its outward side.
+made ``depth`` deep by adding material on its outward side. A groove zone is
+bounded by its own geometry, not by ``REPROFILE_MAX_DISP`` (owner decision
+2026-12-13): the floor moves out by at most the groove's deepest column minus
+the target depth (``fill_bound_final``), so the fill never passes the target
+and never reaches the face beside the groove; the window's displacement bound
+(``max_disp_final``) is that plus the part's retraction limit
+``max(2 delta, 0.01)``, since the fill is added to the retraction.
 
 Zone coordinates (``center``, ``radius``, ``params.axis``, ``params.down_dir``)
 are in the assembled pose at original scale (poses are rigid, so they equal
@@ -48,7 +54,8 @@ import meshops as MO  # noqa: E402
 
 JOINT_TYPES = ("clearance", "press", "snap_ball", "eye_socket")
 STATUSES = ("verified", "approx", "unverified")
-REPROFILE_MAX_DISP = 0.35  # final mm: displacement limit inside re-profile zones (fit_apply, gate)
+REPROFILE_MAX_DISP = 0.35  # final mm: displacement limit inside eye and snap socket re-profile zones (fit_apply,
+                           # gate); groove zones have their own bound (groove_zones)
 GROOVE_STEP = 0.02         # final mm: ray grid of a groove profile (fit_plan, fit_apply, verify_fit)
 GROOVE_KEYS = ("part", "center_orig", "along", "outward", "half_extents_orig", "depth")
 
@@ -289,19 +296,26 @@ def _vec3(x, what: str) -> list[float]:
     return [float(e) for e in x]
 
 
-def groove_zones(decls: list, asm: dict, s: float, part_scale: dict) -> list[dict]:
+def groove_zones(decls: list, asm: dict, s: float, part_scale: dict, deltas: dict) -> list[dict]:
     """Zones of the ``[[fit.groove]]`` declarations of fit.toml.
 
     Each declaration names a part with an assembled pose (``part``), a window
     in the assembled pose at original scale (``center_orig``, ``along`` = the
     groove direction, ``outward`` = the visible side, ``half_extents_orig`` =
     half-sizes along / across / outward, see ``meshops.groove_window``) and the
-    target ``depth`` (final mm). ``meshops.groove_fill`` is run on the part in
-    the assembled pose to check the declaration and predict the fill; the zone
-    is a ``reprofile`` zone with ``mode = "groove"`` and the re-profile
-    displacement limit. Exits naming the declaration on an unknown or missing
-    key, a bad value, a ``groove_fill`` refusal or a fill above
-    ``REPROFILE_MAX_DISP``."""
+    target ``depth`` (final mm, > 0 and below the groove's deepest column).
+    ``meshops.groove_fill`` is run on the part in the assembled pose to check
+    the declaration and predict the fill; the zone is a ``reprofile`` zone with
+    ``mode = "groove"``. Its bound is the groove's own (owner decision
+    2026-12-13; the 0.35 limit of socket re-profiles was set for eye-socket
+    interiors and would stop a groove from reaching its target): the floor moves
+    out by at most ``fill_bound_final`` = deepest column depth - target, which
+    keeps the fill short of the target and of the face beside the groove; the
+    window's displacement bound ``max_disp_final`` adds the part's retraction
+    limit ``max(2 delta, 0.01)`` (``deltas``: final mm per part, as rounded in
+    the plan), since the fill is added to the retraction. Exits naming the
+    declaration on an unknown or missing key, a bad value, a ``groove_fill``
+    refusal or a fill above its bound."""
     zones = []
     for i, d in enumerate(decls, 1):
         what = f"[[fit.groove]] #{i}"
@@ -333,9 +347,11 @@ def groove_zones(decls: list, asm: dict, s: float, part_scale: dict) -> list[dic
         except ValueError as e:
             die(f"{what} on part {key}: {e}")
         fill = info["fill_max"] * k
-        if fill > REPROFILE_MAX_DISP:
-            die(f"{what} on part {key}: a groove {dep:g} deep moves its floor by {fill:.3f} mm, above the re-profile "
-                f"displacement limit {REPROFILE_MAX_DISP} (final mm; groove now {info['depth_before']['median'] * k:.3f} deep)")
+        bound = info["depth_before"]["max"] * k - dep
+        if fill > bound + 1e-9:
+            die(f"{what} on part {key}: a groove {dep:g} deep moves its floor by {fill:.5f} mm, above its own bound "
+                f"{bound:.5f} (deepest column {info['depth_before']['max'] * k:.4f} - target; final mm)")
+        lim = max(2 * round(float(deltas[key]), 5), 0.01)
         zones.append({"part": key, "kind": "reprofile", "center": c,
                       "params": {"joint": f"{key} groove", "mode": "groove", "along": ea.tolist(), "outward": eo.tolist(),
                                  "half_extents_orig": he, "depth_target_final": float(dep),
@@ -343,7 +359,8 @@ def groove_zones(decls: list, asm: dict, s: float, part_scale: dict) -> list[dic
                                  "thickness_min_scaled_final": None if info["thickness_min_before"] is None
                                  else round(info["thickness_min_before"] * k, 4),
                                  "fill_max_final": round(fill, 4), "n_vertices_moved": info["moved"],
-                                 "columns": info["columns"], "max_disp_final": REPROFILE_MAX_DISP}})
+                                 "columns": info["columns"], "fill_bound_final": round(bound, 5),
+                                 "max_disp_final": round(bound + lim, 5)}})
     return zones
 
 
@@ -589,7 +606,7 @@ def main(argv=None) -> int:
                                      "tol_final": tol, "falloff_final": fall,
                                      "max_disp_final": REPROFILE_MAX_DISP}})
 
-    zones += groove_zones(fit.get("groove", []), asm, s, part_scale)
+    zones += groove_zones(fit.get("groove", []), asm, s, part_scale, {k: v["delta"] for k, v in parts_out.items()})
 
     jrows = []
     for i, j in enumerate(joints):
@@ -645,7 +662,8 @@ def main(argv=None) -> int:
         p = z["params"]
         if p.get("mode") == "groove":
             print(f"  groove {z['part']}: depth {p['depth_scaled_final']['median']} -> {p['depth_target_final']} final, "
-                  f"floor moves up to {p['fill_max_final']} mm (limit {p['max_disp_final']}), thinnest wall "
+                  f"floor moves up to {p['fill_max_final']} mm (own bound {p['fill_bound_final']}; window "
+                  f"{p['max_disp_final']} with the retraction), thinnest wall "
                   f"{p['thickness_min_scaled_final']} mm, {p['n_vertices_moved']} vertices")
     print(f"wrote {out}", file=sys.stderr)
     return 0

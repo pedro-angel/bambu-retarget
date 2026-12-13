@@ -10,4 +10,7 @@
 # half_extents_orig = [8.97, 2.37, 2.24] # window half-sizes along / across / outward (original mm); it spans the part
 #                                        # along the groove, its across edges lie on the face beside the groove and
 #                                        # its inner face lies between the groove floor and the back face
-# depth = 0.52                           # target groove depth (final mm)
+# depth = 0.52                           # target groove depth (final mm), > 0 and below the deepest column. The floor
+#                                        # moves out by at most (deepest column depth - depth): a groove's own bound,
+#                                        # not the 0.35 mm socket re-profile limit (owner decision 2026-12-13), so the
+#                                        # fill never passes the target nor reaches the face beside the groove

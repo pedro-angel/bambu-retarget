@@ -226,3 +226,28 @@ def test_groove_measure_before_and_after(strap):
     assert g["thickness_floor_before"] == pytest.approx(0.55 * s, abs=0.005)
     assert g["thickness_floor"] == pytest.approx(1.2 * s, abs=0.005)
     assert g["columns"] > 100
+
+
+def test_groove_displacement_against_the_retraction_alone(strap):
+    import fit_apply as FAp
+    import fit_plan as FP
+    import trimesh
+
+    v, f = strap()
+    pose = np.eye(4)
+    pose[:3, 3] = [1.0, 2.0, 3.0]                     # the zone is in the assembled pose
+    asm = {"B": trimesh.Trimesh(trimesh.transform_points(v, pose), f, process=False)}
+    decl = {"part": "B", "center_orig": [1.0, 0.9, 3.0], "along": [1.0, 0, 0], "outward": [0, -1.0, 0],
+            "half_extents_orig": [3.4, 0.9, 0.8], "depth": 0.5}
+    (z,) = FP.groove_zones([decl], asm, 1.0, {"B": 1.0}, {"B": 0.01})
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    out, _ = FAp.apply_part(v, f, 0.01, 1.0, fit, FAp.zones_raw([z], pose))
+    k = 1.0                                           # final mm per mesh unit, as in apply_part above
+    d = V.groove_displacement(z, v, f, out, 0.01, k, fit, [], pose)
+    assert d["outside_disp_max"] == 0.0 and d["back_disp_max"] == 0.0
+    assert d["n_outside"] > 0 and d["n_behind"] > 0
+    assert d["fill_disp_max"] == pytest.approx(0.65 * k, abs=0.005)
+    moved = out.copy()
+    back = np.flatnonzero((v[:, 1] == 0) & (np.abs(v[:, 2]) < 0.5) & (np.abs(v[:, 0]) < 1.0))
+    moved[back[0]] += [0.0, 0.002, 0.0]                # a back-face vertex behind the window
+    assert V.groove_displacement(z, v, f, moved, 0.01, k, fit, [], pose)["back_disp_max"] == pytest.approx(0.002)

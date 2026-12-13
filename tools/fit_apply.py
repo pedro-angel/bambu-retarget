@@ -29,7 +29,12 @@ falloff, added to the retraction. A reprofile zone with ``mode = "groove"``
 (fit.toml ``[[fit.groove]]``) does not reduce the retraction; the displacement
 of ``meshops.groove_fill`` (along the zone's outward axis, inside its window)
 is added to it, so outside the window every vertex is where the retraction
-alone puts it. Final-mm lengths become mesh units by dividing by ``s`` and the
+alone puts it. Each re-profile zone holds the vertices in it to its own
+``max_disp_final`` (the smallest where zones overlap): ``REPROFILE_MAX_DISP``
+for socket zones, the groove's own bound for groove zones (owner decision
+2026-12-13, see ``fit_plan.groove_zones``); ``limit_reprofile`` reports the
+largest bound of the part's zones (``REPROFILE_MAX_DISP`` without zones).
+Final-mm lengths become mesh units by dividing by ``s`` and the
 part's own uniform transform scale.
 """
 
@@ -65,15 +70,19 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
     w_guard = MO.thickness_guard_weight(th_final, delta, fit["thin_guard"], fit["thin_ramp"])
     w_zone = np.ones(len(vm))
     in_reprofile = np.zeros(len(vm), bool)
+    lim_rz = np.full(len(vm), np.inf)  # each re-profile zone's own bound on its vertices (smallest where they overlap)
     for z in zones_raw:
         if z["params"].get("mode") == "groove":  # added to the retraction, which it does not reduce
-            in_reprofile |= MO.groove_window(vm, z["center"], z["along"], z["outward"], z["params"]["half_extents_orig"])
+            win = MO.groove_window(vm, z["center"], z["along"], z["outward"], z["params"]["half_extents_orig"])
+            in_reprofile |= win
+            lim_rz[win] = np.minimum(lim_rz[win], float(z["params"]["max_disp_final"]))
             continue
         mask = MO.sphere_zone_mask(vm, z["center"], z["radius"], z["params"]["tol_final"] / k,
                                    z["params"]["falloff_final"] / k)
         w_zone *= 1.0 - mask
         if z["kind"] == "reprofile":
             in_reprofile |= mask > 0
+            lim_rz[mask > 0] = np.minimum(lim_rz[mask > 0], float(z["params"].get("max_disp_final", REPROFILE_MAX_DISP)))
     field = delta * w_guard * w_zone / k
     if delta > 0:
         v1, rinfo = MO.retract(vm, fo, field, return_info=True)
@@ -144,9 +153,11 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
     st = {"delta": delta, "max_disp": round(float(disp.max(initial=0)), 5),
           "max_disp_outside_reprofile": round(float(disp[outside].max(initial=0)), 5),
           "max_disp_reprofile": round(float(disp[in_reprofile].max(initial=0)), 5),
-          "limit": limit, "limit_reprofile": REPROFILE_MAX_DISP,
+          "limit": limit, "limit_reprofile": max((float(z["params"].get("max_disp_final", REPROFILE_MAX_DISP))
+                                                  for z in zones_raw if z["kind"] == "reprofile"),
+                                                 default=REPROFILE_MAX_DISP),
           "limit_ok": bool(disp[outside].max(initial=0) <= limit + 1e-9
-                           and disp[in_reprofile].max(initial=0) <= REPROFILE_MAX_DISP + 1e-9),
+                           and (disp[in_reprofile] <= lim_rz[in_reprofile] + 1e-9).all()),
           "flipped": flipped, "inverted": flipped,
           "retract_faces_fixed": rinfo["faces_fixed"], "retract_flip_rounds": rinfo["flip_rounds"],
           "retract_capped_vertices": rinfo["capped"],

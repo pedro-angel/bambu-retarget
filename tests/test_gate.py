@@ -470,10 +470,10 @@ def plan_vf_groove(**g):
     plan, vf = plan_ok(), vf_ok()
     plan["zones"].append({"part": "2:0", "kind": "reprofile",
                           "params": {"mode": "groove", "joint": "2:0 groove", "depth_target_final": 0.5,
-                                     "max_disp_final": 0.35}})
+                                     "fill_bound_final": 0.66, "max_disp_final": 0.35}})
     row = {"part": "2:0", "joint": "2:0 groove", "name": "strap", "depth_target": 0.5, "depth": 0.505, "depth_min": 0.49, "depth_max": 0.51,
            "depth_before": 1.16, "thickness_min_before": 0.55, "thickness_min": 1.2, "columns": 290,
-           "outside_disp_max": 0.0, "back_disp_max": 0.0}
+           "outside_disp_max": 0.0, "back_disp_max": 0.0, "fill_disp_max": 0.64}
     row.update(g)
     vf["grooves"] = [row]
     return plan, vf
@@ -487,7 +487,8 @@ def test_groove_rows_pass_and_thickness_is_reported_only():
     assert [(r["name"], r["decides"]) for r in gr] == [
         ("2:0 profundidad del surco", True),
         ("2:0 espesor mínimo en el surco", False),
-        ("2:0 desplazamiento fuera del surco respecto a la retracción sola", True)]
+        ("2:0 desplazamiento fuera del surco respecto a la retracción sola", True),
+        ("2:0 relleno del surco respecto a la retracción sola", True)]
     md = G.render_report(rows, vg_ok(), vf, plan, "nota")
     assert "## Surcos re-perfilados" in md and "1.160" in md and "0.550" in md
 
@@ -496,6 +497,8 @@ def test_groove_rows_pass_and_thickness_is_reported_only():
     (dict(depth=0.525), "2:0 profundidad del surco"),        # target 0.5 +/- 0.02
     (dict(depth=None), "2:0 profundidad del surco"),
     (dict(outside_disp_max=0.0011), "2:0 desplazamiento fuera del surco respecto a la retracción sola"),
+    (dict(fill_disp_max=0.6611), "2:0 relleno del surco respecto a la retracción sola"),  # bound 0.66 (+ 0.001 file)
+    (dict(fill_disp_max=None), "2:0 relleno del surco respecto a la retracción sola"),
 ])
 def test_nogo_on_groove_rows(g, bad):
     plan, vf = plan_vf_groove(**g)

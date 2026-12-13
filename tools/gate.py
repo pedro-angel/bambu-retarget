@@ -60,8 +60,10 @@ limits come from the fit plan (``max(2 delta, 0.01)``, the part's
 ``max_disp_final``) and are cross-checked against ``fit_apply.json``'s ``limit``;
 the target height and the residual flag come from the fit policy in the plan.
 A re-profiled groove (``mode = "groove"`` zone) decides on its depth measured on
-the output (its target +/- ``GROOVE_TOL``) and on what the fill moved outside
-the groove (at most ``DISP_FILE_TOL``); its thinnest wall is reported only.
+the output (its target +/- ``GROOVE_TOL``), on what the fill moved outside the
+groove (at most ``DISP_FILE_TOL``) and on the fill itself against the groove's
+own bound ``fill_bound_final`` (deepest column depth - target; owner decision
+2026-12-13; + ``DISP_FILE_TOL`` for the 3MF); its thinnest wall is reported only.
 """
 
 from __future__ import annotations
@@ -260,6 +262,10 @@ def evaluate_fit(vf: dict, plan: dict) -> list[dict]:
         od = g.get("outside_disp_max")
         rows.append(_row("surco", f"{k} desplazamiento fuera del surco respecto a la retracción sola", od,
                          f"≤ {DISP_FILE_TOL}", _within(od, None, DISP_FILE_TOL)))
+        fd, fb = g.get("fill_disp_max"), p.get("fill_bound_final")
+        rows.append(_row("surco", f"{k} relleno del surco respecto a la retracción sola", fd,
+                         f"≤ {_n(fb, 4)} (profundidad del surco − objetivo)",
+                         fb is not None and _within(fd, None, fb + DISP_FILE_TOL)))
 
     h = vf.get("height") or {}
     target_h = plan.get("target_height_mm", h.get("target"))
@@ -532,13 +538,18 @@ def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_
               "retracción. Profundidad: mediana por columnas a lo largo del surco, desde la línea entre los dos bordes "
               "de la ventana. Espesor, medido en la dirección hacia fuera: el mínimo en la ventana y la mediana bajo el "
               "fondo del surco. Medido sobre la malla de origen escalada (antes) y la del 3MF de salida (después).\n",
+              "Relleno: lo que el fondo sale hacia fuera respecto a la retracción sola; su límite es la profundidad de "
+              "la columna más honda menos el objetivo (decisión del propietario 2026-12-13), así que nunca pasa del "
+              "objetivo ni llega a la cara junto al surco.\n",
               "| pieza | profundidad antes | objetivo | después (mín.–máx.) | espesor mínimo antes → después | "
-              "espesor bajo el fondo antes → después | desplazado fuera del surco |\n|---|---|---|---|---|---|---|"]
+              "espesor bajo el fondo antes → después | relleno (límite) | desplazado fuera del surco |\n"
+              "|---|---|---|---|---|---|---|---|"]
         for g in vf["grooves"]:
             L.append(f"| {g['part']} | {_n(g.get('depth_before'))} | {_n(g.get('depth_target'))} | {_n(g.get('depth'))} "
                      f"({_n(g.get('depth_min'))}–{_n(g.get('depth_max'))}) | {_n(g.get('thickness_min_before'))} → "
                      f"{_n(g.get('thickness_min'))} | {_n(g.get('thickness_floor_before'))} → "
-                     f"{_n(g.get('thickness_floor'))} | {_n(g.get('outside_disp_max'), 4)} |")
+                     f"{_n(g.get('thickness_floor'))} | {_n(g.get('fill_disp_max'), 4)} ({_n(g.get('fill_bound'), 4)}) | "
+                     f"{_n(g.get('outside_disp_max'), 4)} |")
         L.append("")
 
     L = S["fina"] = ["## Zonas finas: cobertura de extrusión\n"]
