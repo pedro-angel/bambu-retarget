@@ -19,6 +19,9 @@ iterates with the height rule ``s = (target_height + d_top + d_bottom) / H_orig`
 to a fixed point, fits the ball / socket spheres and writes ``build/<name>/fit_plan.json``.
 A verified snap_ball joint with total ``bias`` > 0 (fit.toml plus joint) gets an
 enlarge zone on its socket (``snap_zones``); with bias 0 both sides are protected.
+Each ``[[fit.groove]]`` table of fit.toml becomes a ``reprofile`` zone with
+``mode = "groove"`` (``groove_zones``): the groove inside the declared window is
+made ``depth`` deep by adding material on its outward side.
 
 Zone coordinates (``center``, ``radius``, ``params.axis``, ``params.down_dir``)
 are in the assembled pose at original scale (poses are rigid, so they equal
@@ -46,6 +49,8 @@ import meshops as MO  # noqa: E402
 JOINT_TYPES = ("clearance", "press", "snap_ball", "eye_socket")
 STATUSES = ("verified", "approx", "unverified")
 REPROFILE_MAX_DISP = 0.35  # final mm: displacement limit inside re-profile zones (fit_apply, gate)
+GROOVE_STEP = 0.02         # final mm: ray grid of a groove profile (fit_plan, fit_apply, verify_fit)
+GROOVE_KEYS = ("part", "center_orig", "along", "outward", "half_extents_orig", "depth")
 
 
 def die(msg: str):
@@ -274,6 +279,72 @@ def snap_zones(a: str, b: str, c, R: float, sock: dict, prof: dict, s: float, k_
                            "n_vertices_surface": info["surface"], "n_vertices_blend": info["blend"],
                            "max_disp_final": REPROFILE_MAX_DISP}}
     return zones, {"bias_final": bias, "undercut_scaled_final": round(undercut * s, 4), "undercut_predicted_final": pred}
+
+
+def _vec3(x, what: str) -> list[float]:
+    ok = isinstance(x, list) and len(x) == 3 and all(
+        isinstance(e, (int, float)) and not isinstance(e, bool) and math.isfinite(e) for e in x)
+    if not ok:
+        die(f"{what}: expected a list of 3 numbers, got {x!r}")
+    return [float(e) for e in x]
+
+
+def groove_zones(decls: list, asm: dict, s: float, part_scale: dict) -> list[dict]:
+    """Zones of the ``[[fit.groove]]`` declarations of fit.toml.
+
+    Each declaration names a part with an assembled pose (``part``), a window
+    in the assembled pose at original scale (``center_orig``, ``along`` = the
+    groove direction, ``outward`` = the visible side, ``half_extents_orig`` =
+    half-sizes along / across / outward, see ``meshops.groove_window``) and the
+    target ``depth`` (final mm). ``meshops.groove_fill`` is run on the part in
+    the assembled pose to check the declaration and predict the fill; the zone
+    is a ``reprofile`` zone with ``mode = "groove"`` and the re-profile
+    displacement limit. Exits naming the declaration on an unknown or missing
+    key, a bad value, a ``groove_fill`` refusal or a fill above
+    ``REPROFILE_MAX_DISP``."""
+    zones = []
+    for i, d in enumerate(decls, 1):
+        what = f"[[fit.groove]] #{i}"
+        if not isinstance(d, dict):
+            die(f"{what}: expected a table")
+        extra = sorted(set(d) - set(GROOVE_KEYS))
+        if extra:
+            die(f"{what}: unknown key {extra[0]!r} (expected {', '.join(GROOVE_KEYS)})")
+        miss = [k for k in GROOVE_KEYS if k not in d]
+        if miss:
+            die(f"{what}: missing {', '.join(miss)}")
+        key = d["part"]
+        if key not in asm:
+            die(f"{what}: part {key!r} has no assembled pose")
+        c = _vec3(d["center_orig"], f"{what} center_orig")
+        al = _vec3(d["along"], f"{what} along")
+        ou = _vec3(d["outward"], f"{what} outward")
+        he = _vec3(d["half_extents_orig"], f"{what} half_extents_orig")
+        if min(he) <= 0:
+            die(f"{what}: half_extents_orig must be positive, got {he}")
+        dep = d["depth"]
+        if isinstance(dep, bool) or not isinstance(dep, (int, float)) or not math.isfinite(dep) or dep <= 0:
+            die(f"{what}: depth must be a positive number (final mm), got {dep!r}")
+        k = s * part_scale[key]
+        m = asm[key]
+        try:
+            _, ea, _, eo = MO.groove_frame(c, al, ou)
+            _, info = MO.groove_fill(m.vertices, m.faces, c, al, ou, he, dep / k, GROOVE_STEP / k)
+        except ValueError as e:
+            die(f"{what} on part {key}: {e}")
+        fill = info["fill_max"] * k
+        if fill > REPROFILE_MAX_DISP:
+            die(f"{what} on part {key}: a groove {dep:g} deep moves its floor by {fill:.3f} mm, above the re-profile "
+                f"displacement limit {REPROFILE_MAX_DISP} (final mm; groove now {info['depth_before']['median'] * k:.3f} deep)")
+        zones.append({"part": key, "kind": "reprofile", "center": c,
+                      "params": {"joint": f"{key} groove", "mode": "groove", "along": ea.tolist(), "outward": eo.tolist(),
+                                 "half_extents_orig": he, "depth_target_final": float(dep),
+                                 "depth_scaled_final": {q: round(x * k, 4) for q, x in info["depth_before"].items()},
+                                 "thickness_min_scaled_final": None if info["thickness_min_before"] is None
+                                 else round(info["thickness_min_before"] * k, 4),
+                                 "fill_max_final": round(fill, 4), "n_vertices_moved": info["moved"],
+                                 "columns": info["columns"], "max_disp_final": REPROFILE_MAX_DISP}})
+    return zones
 
 
 # --------------------------------------------------------------------------
@@ -518,6 +589,8 @@ def main(argv=None) -> int:
                                      "tol_final": tol, "falloff_final": fall,
                                      "max_disp_final": REPROFILE_MAX_DISP}})
 
+    zones += groove_zones(fit.get("groove", []), asm, s, part_scale)
+
     jrows = []
     for i, j in enumerate(joints):
         g = gaps.get(i)
@@ -568,6 +641,12 @@ def main(argv=None) -> int:
               f"rim {sp['socket_profile']['theta_rim_deg']} deg, undercut/lip orig {sp['undercut_orig']}"
               + (f", bias {sp['bias_final']}: undercut final {sp['undercut_scaled_final']} -> "
                  f"{sp['undercut_predicted_final']} predicted" if "bias_final" in sp else ""))
+    for z in zones:
+        p = z["params"]
+        if p.get("mode") == "groove":
+            print(f"  groove {z['part']}: depth {p['depth_scaled_final']['median']} -> {p['depth_target_final']} final, "
+                  f"floor moves up to {p['fill_max_final']} mm (limit {p['max_disp_final']}), thinnest wall "
+                  f"{p['thickness_min_scaled_final']} mm, {p['n_vertices_moved']} vertices")
     print(f"wrote {out}", file=sys.stderr)
     return 0
 

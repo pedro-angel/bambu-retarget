@@ -25,8 +25,12 @@ the plan's targets; other surface in the socket window keeps its scaled shape.
 A reprofile zone with ``mode = "enlarge"`` (snap-ball bias) instead moves the
 socket surface with its mouth (``meshops.socket_surface``) radially about the
 socket centre by ``bias_final``, with the ``meshops.socket_enlarge_target``
-falloff, added to the retraction. Final-mm lengths become mesh units by dividing
-by ``s`` and the part's own uniform transform scale.
+falloff, added to the retraction. A reprofile zone with ``mode = "groove"``
+(fit.toml ``[[fit.groove]]``) does not reduce the retraction; the displacement
+of ``meshops.groove_fill`` (along the zone's outward axis, inside its window)
+is added to it, so outside the window every vertex is where the retraction
+alone puts it. Final-mm lengths become mesh units by dividing by ``s`` and the
+part's own uniform transform scale.
 """
 
 from __future__ import annotations
@@ -42,7 +46,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inspect_3mf as I  # noqa: E402
 import meshops as MO  # noqa: E402
-from fit_plan import REPROFILE_MAX_DISP, check_component_scale, load_inputs, rigid_scale  # noqa: E402
+from fit_plan import GROOVE_STEP, REPROFILE_MAX_DISP, check_component_scale, load_inputs, rigid_scale  # noqa: E402
 
 
 def die(msg: str):
@@ -62,6 +66,9 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
     w_zone = np.ones(len(vm))
     in_reprofile = np.zeros(len(vm), bool)
     for z in zones_raw:
+        if z["params"].get("mode") == "groove":  # added to the retraction, which it does not reduce
+            in_reprofile |= MO.groove_window(vm, z["center"], z["along"], z["outward"], z["params"]["half_extents_orig"])
+            continue
         mask = MO.sphere_zone_mask(vm, z["center"], z["radius"], z["params"]["tol_final"] / k,
                                    z["params"]["falloff_final"] / k)
         w_zone *= 1.0 - mask
@@ -73,10 +80,21 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
     else:
         v1, rinfo = vm.copy(), {"faces_fixed": 0, "flip_rounds": 0, "capped": 0}
     socket_moved = np.zeros(len(vm), bool)
+    grooves, fill = {}, np.zeros_like(vm)
     for z in zones_raw:
         if z["kind"] != "reprofile":
             continue
         p = z["params"]
+        if p.get("mode") == "groove":
+            # the groove floor moves along the zone's outward axis; added to the retraction
+            try:
+                g, gi = MO.groove_fill(vm, fo, z["center"], z["along"], z["outward"], p["half_extents_orig"],
+                                       p["depth_target_final"] / k, GROOVE_STEP / k)
+            except ValueError as e:
+                die(f"groove zone {p['joint']}: {e}")
+            fill += g[:, None] * MO.groove_frame(z["center"], z["along"], z["outward"])[3]
+            grooves[p["joint"]] = (z, g, gi)
+            continue
         if p.get("mode") == "enlarge":
             # snap-ball bias: the socket surface with its mouth moves radially by the bias, added to the
             # retraction (zero inside radius + tol, where the surface lies unless it continues outward)
@@ -103,8 +121,22 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
         ok = np.isfinite(tgt)
         v1[ok] = z["center"] + q[ok] * (tgt[ok] / r[ok])[:, None]
         socket_moved |= ok & (np.abs(tgt - r) > 1e-12)
+    gst = {}
+    if grooves:
+        before_fill = MO.fix_flips(vm, v1, fo)[0]  # what the retraction (and sockets) alone give
+        v1 = v1 + fill
     v2, rounds, touched = MO.fix_flips(vm, v1, fo)
     flipped = int(MO.flipped_faces(vm, v2, fo).sum())
+    for jid, (z, g, gi) in grooves.items():
+        p = z["params"]
+        after = MO.groove_profile(v2, fo, z["center"], z["along"], z["outward"], p["half_extents_orig"], GROOVE_STEP / k)
+        r = lambda x: None if x is None else round(x * k, 5)  # noqa: E731
+        gst[jid] = {"moved": int((g > 0).sum()), "fill_max": r(gi["fill_max"]),
+                    "depth_before": r(gi["depth_before"]["median"]), "depth_target": p["depth_target_final"],
+                    "depth_after": r(after["depth_median"]), "thickness_min_before": r(gi["thickness_min_before"]),
+                    "thickness_min_after": r(after["thickness_min"]),
+                    # crossings the fill added to the retracted mesh (pairs it did not move are not counted)
+                    "new_crossings": len(MO.new_crossings(before_fill, v2, fo))}
     disp = np.linalg.norm(v2 - vm, axis=1) * k
     out = v2[inv]
     limit = max(2 * delta, 0.01)
@@ -124,7 +156,25 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
           "socket_vertices_moved": int(socket_moved.sum()),
           "vertices": int(len(verts)), "merged_vertices": int(len(vm)),
           "topology_same": bool(out.shape == np.asarray(verts).shape)}
+    if gst:
+        st["groove"] = gst
     return out, st
+
+
+def zones_raw(zones: list, pose) -> list:
+    """Plan zones (assembled pose) in the coordinates of the part's raw mesh:
+    centre through the inverse pose, ``axis`` / ``down_dir`` / ``along`` /
+    ``outward`` of the params through its rotation, as top-level keys."""
+    Minv = np.linalg.inv(np.array(pose))
+    out = []
+    for z in zones:
+        zz = dict(z)
+        zz["center"] = I.apply(Minv, np.array([z["center"]]))[0]
+        for key in ("axis", "down_dir", "along", "outward"):
+            if key in z["params"]:
+                zz[key] = Minv[:3, :3] @ np.array(z["params"][key])
+        out.append(zz)
+    return out
 
 
 def thicken_part(verts, faces, th: dict, k: float):
@@ -242,26 +292,25 @@ def main(argv=None) -> int:
         if zones:
             if key not in poses:
                 die(f"part {key} has zones but no pose")
-            M = np.array(poses[key])
-            Minv = np.linalg.inv(M)
-            for z in zones:
-                zz = dict(z)
-                zz["center"] = I.apply(Minv, np.array([z["center"]]))[0]
-                if "axis" in z["params"]:
-                    zz["axis"] = Minv[:3, :3] @ np.array(z["params"]["axis"])
-                    zz["down_dir"] = Minv[:3, :3] @ np.array(z["params"]["down_dir"])
-                zr.append(zz)
+            zr = zones_raw(zones, poses[key])
         out, st = apply_part(p.verts, p.faces, delta, k, fit, zr)
         if out.shape != p.verts.shape:
             die(f"part {key}: override has {len(out)} vertices, mesh has {len(p.verts)}")
         if st["flipped"]:
             die(f"part {key}: {st['flipped']} flipped triangles remain")
+        for jid, g in st.get("groove", {}).items():
+            if g["new_crossings"]:
+                die(f"part {key}: groove zone {jid} left {g['new_crossings']} new edge-triangle crossings")
         np.save(odir / f"{p.part_id}.npy", out.astype(np.float64))
         st.update(written=True, mesh_id=p.part_id, source=pp["source"], part_scale=ps)
         report["parts"][key] = st
         print(f"  {key:5} mesh {p.part_id:3} delta {delta:.4f} max_disp {st['max_disp']:.4f} "
               f"(limit {st['limit']:.3f}, reprofile {st['max_disp_reprofile']:.4f}) flipped {st['flipped']} "
               f"guarded {st['guarded_fraction']:.4f} zone {st['zone_fraction']:.4f} socket {st['socket_vertices_moved']}")
+        for jid, g in st.get("groove", {}).items():
+            print(f"        {jid}: depth {g['depth_before']} -> {g['depth_after']} (target {g['depth_target']}), thinnest "
+                  f"wall {g['thickness_min_before']} -> {g['thickness_min_after']}, fill max {g['fill_max']}, "
+                  f"{g['moved']} vertices, new crossings {g['new_crossings']}")
     (build / "fit_apply.json").write_text(json.dumps(report, indent=1))
     bad = [k for k, v in report["parts"].items() if v.get("written") and not v["limit_ok"]]
     if bad:

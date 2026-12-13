@@ -20,6 +20,9 @@ uses; callers convert final millimetres to mesh units before calling.
 * ``socket_surface`` / ``socket_enlarge_target`` - a socket's concave surface
                        with its mouth, and its radial enlargement with a
                        falloff over the edge-path distance.
+* ``groove_profile`` / ``groove_fill`` - depth and wall thickness of a groove
+                       in a declared window, and the displacement along the
+                       window's outward axis that makes it shallower.
 * ``solve_deltas``   - bounded least squares for per-part retraction.
 """
 
@@ -978,6 +981,183 @@ def reprofile_socket(vertices, center, r_target_fn) -> np.ndarray:
     out = v.copy()
     out[ok] = c + q[ok] * (rt[ok] / r[ok])[:, None]
     return out
+
+
+# --------------------------------------------------------------------------
+# groove re-profile
+# --------------------------------------------------------------------------
+
+GROOVE_EDGE_FRACTION = 0.25  # the fill fades to 0 over the outer quarter of the window's across half-width
+
+
+def groove_frame(center, along, outward):
+    """Orthonormal frame of a groove window: (centre, e_along, e_across,
+    e_out). ``e_out`` is ``outward`` normalised (the visible side), ``e_along``
+    is ``along`` without its outward component, ``e_across = e_out x e_along``.
+    ValueError if ``along`` is parallel to ``outward``."""
+    c = np.asarray(center, float)
+    eo = np.asarray(outward, float)
+    eo = eo / np.linalg.norm(eo)
+    al = np.asarray(along, float)
+    ea = al - (al @ eo) * eo
+    if np.linalg.norm(ea) <= 1e-6 * np.linalg.norm(al):
+        raise ValueError("along is parallel to outward")
+    ea = ea / np.linalg.norm(ea)
+    return c, ea, np.cross(eo, ea), eo
+
+
+def _groove_coords(vertices, center, along, outward):
+    c, ea, et, eo = groove_frame(center, along, outward)
+    q = np.asarray(vertices, float) - c
+    return q @ ea, q @ et, q @ eo
+
+
+def groove_window(vertices, center, along, outward, half_extents) -> np.ndarray:
+    """Mask of the points inside the window: the box ``|a| <= L``, ``|t| <=
+    W``, ``|u| <= D`` about ``center`` in the ``groove_frame`` (``half_extents
+    = (L, W, D)``)."""
+    a, t, u = _groove_coords(vertices, center, along, outward)
+    L, W, D = (float(x) for x in half_extents)
+    return (np.abs(a) <= L) & (np.abs(t) <= W) & (np.abs(u) <= D)
+
+
+def groove_profile(vertices, faces, center, along, outward, half_extents, step: float) -> dict:
+    """Profile of a groove that runs along ``along`` across a part's face, seen
+    from ``outward``, inside the window ``center`` +/- ``half_extents`` (see
+    ``groove_window``; units of the mesh).
+
+    Rays are cast along ``-e_out`` from just outside the window's outer face on
+    a grid with spacing <= ``step`` over ``|a| <= L``, ``|t| <= W``. Per ray:
+    ``u`` = outward coordinate of the first hit (NaN: no hit) and ``thickness``
+    = length of solid along the ray in the stretches of solid entered in front
+    of the window's inner face (``u >= -D``), to where each is left (exit minus
+    entry distances): the part's section along the outward axis at that point,
+    a lip the ray grazes included, other parts of the mesh further back not;
+    NaN for an odd hit count. A column (one ``a``) is valid when every ray in it hits; its chord
+    is the straight line between its two edge values (``t = -W``, ``t = +W``),
+    i.e. the face beside the groove, and ``depth = chord - u``; the column depth
+    is the largest. ``ends_clear``: no ray of the end columns (``a = +/-L``)
+    hits, i.e. the window spans the part along the groove.
+
+    Returns a dict with the grids (``a``, ``t``, ``u``, ``thickness``,
+    ``chord``, ``depth``), ``valid``, ``column_depth`` and
+    ``column_floor_thickness`` (thickness at the column's deepest point) per
+    column (NaN when invalid), ``ends_clear`` and, over valid columns,
+    ``depth_median`` / ``depth_min`` / ``depth_max``, ``thickness_min`` and
+    ``thickness_floor_median`` (None without a valid column)."""
+    c, ea, et, eo = groove_frame(center, along, outward)
+    L, W, D = (float(x) for x in half_extents)
+    A = np.linspace(-L, L, int(np.ceil(2 * L / step)) + 1)
+    T = np.linspace(-W, W, int(np.ceil(2 * W / step)) + 1)
+    AA, TT = np.meshgrid(A, T, indexing="ij")
+    start = D + step
+    o = c + AA.reshape(-1, 1) * ea + TT.reshape(-1, 1) * et + start * eo
+    d = np.tile(-eo, (len(o), 1))
+    m = _ray_mesh(vertices, faces)
+    loc, ri, _ = m.ray.intersects_location(o, d, multiple_hits=True)
+    dist = np.einsum("ij,ij->i", loc - o[ri], d[ri])
+    first = np.full(len(o), np.inf)
+    np.minimum.at(first, ri, dist)
+    # solid length along each ray: hits sorted per ray (hits on a shared edge, closer than tol, are one
+    # crossing) alternate entry / exit; the exit distances minus the entry distances. An odd count
+    # (a grazing ray) is not classified.
+    tol = 1e-6 * (L + W + D)
+    order = np.lexsort((dist, ri))
+    ri_s, d_s = ri[order], dist[order]
+    keep = np.r_[True, (ri_s[1:] != ri_s[:-1]) | (d_s[1:] - d_s[:-1] >= tol)]
+    ri_s, d_s = ri_s[keep], d_s[keep]
+    start_of = np.r_[True, ri_s[1:] != ri_s[:-1]]
+    rank = np.arange(len(ri_s)) - np.maximum.accumulate(np.where(start_of, np.arange(len(ri_s)), 0))
+    count = np.bincount(ri_s, minlength=len(o))
+    entry = np.where(rank % 2 == 0, d_s, np.r_[0.0, d_s[:-1]])  # entry distance of each hit's solid segment
+    inside = entry <= start + D + tol                               # segments entered in front of the inner face
+    solid = np.zeros(len(o))
+    np.add.at(solid, ri_s[inside], np.where(rank % 2 == 1, d_s, -d_s)[inside])
+    TH = np.where((count > 0) & (count % 2 == 0), solid, np.nan).reshape(AA.shape)
+    U = np.where(np.isfinite(first), start - first, np.nan).reshape(AA.shape)
+    valid = np.isfinite(U).all(1)
+    chord = U[:, :1] + (U[:, -1:] - U[:, :1]) * (T + W) / (2 * W)
+    depth = chord - U
+    cd = np.full(len(A), np.nan)
+    cf = np.full(len(A), np.nan)
+    if valid.any():
+        deep = np.argmax(depth[valid], axis=1)
+        cd[valid] = depth[valid][np.arange(len(deep)), deep]
+        cf[valid] = TH[valid][np.arange(len(deep)), deep]
+    ends_clear = bool(not np.isfinite(U[0]).any() and not np.isfinite(U[-1]).any())
+    out = {"a": A, "t": T, "u": U, "thickness": TH, "chord": chord, "depth": depth, "valid": valid,
+           "column_depth": cd, "column_floor_thickness": cf, "ends_clear": ends_clear,
+           "depth_median": None, "depth_min": None, "depth_max": None, "thickness_min": None,
+           "thickness_floor_median": None}
+    if valid.any():
+        th = TH[valid]
+        out.update(depth_median=float(np.median(cd[valid])), depth_min=float(cd[valid].min()),
+                   depth_max=float(cd[valid].max()),
+                   thickness_min=float(np.nanmin(th)) if np.isfinite(th).any() else None,
+                   thickness_floor_median=float(np.nanmedian(cf[valid])) if np.isfinite(cf[valid]).any() else None)
+    return out
+
+
+def groove_fill(vertices, faces, center, along, outward, half_extents, depth: float, step: float):
+    """Displacement along ``e_out`` (per vertex, mesh units, >= 0) that makes a
+    groove ``depth`` deep: material is added on the visible side only.
+
+    With the ``groove_profile`` columns (chord ``c(a, t)``, column depth
+    ``d(a)``, interpolated along the groove and held at the last valid column
+    beyond it) and ``f = 1 - depth / d`` (0 where the column is already at most
+    ``depth`` deep), a point at outward coordinate ``u`` in the window's
+    footprint moves by
+
+    * ``f (c - u)`` above the column floor ``u_fl = c - d`` (the groove is
+      scaled down in depth: lips stay, the floor rises to ``depth``),
+    * ``f d (u + D) / (u_fl + D)`` between the window's inner face ``u = -D``
+      and the floor (the wall behind the floor and the part's sides stretch),
+    * 0 behind the inner face (the back of the part does not move),
+
+    times a fade to 0 over the outer ``GROOVE_EDGE_FRACTION`` of the across
+    half-width. The motion is monotone in ``u`` along each line, so it does
+    not fold the surface.
+
+    ValueError when: the part sticks out through the window's outer face, it
+    continues past the window's ends along the groove (``ends_clear``), no
+    column is complete, the groove floor lies behind the inner face, or the
+    groove is already at most ``depth`` deep. Returns (displacement, info)."""
+    v = np.asarray(vertices, float)
+    _, _, _, eo = groove_frame(center, along, outward)
+    L, W, D = (float(x) for x in half_extents)
+    a, t, u = _groove_coords(v, center, along, outward)
+    foot = (np.abs(a) <= L) & (np.abs(t) <= W)
+    if (u[foot] > D).any():
+        raise ValueError(f"the part sticks out through the window's outer face (u up to {u[foot].max():.4f} > {D:g})")
+    pr = groove_profile(v, faces, center, along, outward, half_extents, step)
+    if not pr["ends_clear"]:
+        raise ValueError(f"the part continues beyond the window's ends along the groove (|a| = {L:g}); "
+                         "the window must span the part")
+    ok = pr["valid"]
+    if not ok.any():
+        raise ValueError("no complete column: the window's across edges must lie on the part's face beside the groove")
+    if pr["depth_max"] <= depth:
+        raise ValueError(f"the groove is already at most {depth:g} deep (deepest column {pr['depth_max']:.4f})")
+    sel = foot & (u >= -D)
+    A = pr["a"][ok]
+    lo = np.interp(a[sel], A, pr["u"][ok, 0])
+    hi = np.interp(a[sel], A, pr["u"][ok, -1])
+    dc = np.interp(a[sel], A, pr["column_depth"][ok])
+    ch = lo + (hi - lo) * (t[sel] + W) / (2 * W)
+    fr = np.clip(1.0 - depth / dc, 0.0, 1.0)
+    u_fl = ch - dc
+    if (u_fl <= -D).any():
+        raise ValueError(f"the groove floor lies behind the window's inner face (u down to {u_fl.min():.4f} <= {-D:g})")
+    us = u[sel]
+    g = np.where(us >= u_fl, fr * np.clip(ch - us, 0.0, None), fr * dc * (us + D) / (u_fl + D))
+    g *= smoothstep((W - np.abs(t[sel])) / (GROOVE_EDGE_FRACTION * W))
+    disp = np.zeros(len(v))
+    disp[sel] = g
+    cd = pr["column_depth"][ok]
+    info = {"moved": int((disp > 0).sum()), "fill_max": float(disp.max(initial=0.0)), "columns": int(ok.sum()),
+            "depth_before": {"median": float(np.median(cd)), "min": float(cd.min()), "max": float(cd.max())},
+            "thickness_min_before": pr["thickness_min"], "depth_target": float(depth)}
+    return disp, info
 
 
 # --------------------------------------------------------------------------

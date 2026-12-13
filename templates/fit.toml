@@ -1,1 +1,13 @@
 # Example fit policy: values used on a 116 mm figure scaled to 50 mm at 0.08 mm layers. Starting values, not validated on other figures.
+
+# Optional, one table per groove (after the [fit] keys): make a groove shallower by adding material on its
+# visible side (fit_plan.groove_zones, meshops.groove_fill; agents/fit-engineer.md).
+# [[fit.groove]]
+# part = "7:0"                           # part key; it needs an assembled pose
+# center_orig = [-0.18, -27.82, 12.39]   # window centre, assembled pose, original mm
+# along = [1.0, 0.0, 0.0]                # groove direction
+# outward = [0.0, -1.0, 0.0]             # visible side: the floor moves this way, nothing behind the window does
+# half_extents_orig = [8.97, 2.37, 2.24] # window half-sizes along / across / outward (original mm); it spans the part
+#                                        # along the groove, its across edges lie on the face beside the groove and
+#                                        # its inner face lies between the groove floor and the back face
+# depth = 0.52                           # target groove depth (final mm)
