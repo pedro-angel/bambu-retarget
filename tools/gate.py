@@ -59,6 +59,11 @@ limits come from the fit plan (``max(2 delta, 0.01)``, the part's
 ``thicken.max`` for thickened parts, each eye re-profile zone's
 ``max_disp_final``) and are cross-checked against ``fit_apply.json``'s ``limit``;
 the target height and the residual flag come from the fit policy in the plan.
+A re-profiled groove (``mode = "groove"`` zone) decides on its depth measured on
+the output (its target +/- ``GROOVE_TOL``), on what the fill moved outside the
+groove (at most ``DISP_FILE_TOL``) and on the fill itself against the groove's
+own bound ``fill_bound_final`` (deepest column depth - target; owner decision
+2026-12-13; + ``DISP_FILE_TOL`` for the 3MF); its thinnest wall is reported only.
 """
 
 from __future__ import annotations
@@ -83,6 +88,7 @@ RESEAT_TOL = 0.02        # bed-touching part min z within 0.02 of 0 in print pos
 SCALE_RTOL = 1e-6        # build-item scale vs fit_plan scale (relative)
 DISP_FILE_TOL = 1e-3     # file displacement vs fit_apply max_disp (mm)
 LIMIT_TOL = 1e-6         # fit_apply limit vs plan-derived limit (mm)
+GROOVE_TOL = 0.02        # re-profiled groove depth within its target +/- 0.02 (as the eye lip)
 
 # inputs in the order they must have been produced (mtime non-decreasing)
 CHAIN = ("fit_plan.json", "fit_apply.json", "retargeted.3mf", "slice/sliced.3mf")
@@ -237,6 +243,29 @@ def evaluate_fit(vf: dict, plan: dict) -> list[dict]:
         dec = s.get("status", "verified") == "verified"
         rows.append(_row("rótula", f"{s['joint']} socavado", s.get("undercut"), f"≥ {UNDERCUT_MIN}",
                          _within(s.get("undercut"), UNDERCUT_MIN, None), dec))
+
+    gm = {g.get("joint"): g for g in vf.get("grooves", [])}
+    for z in plan.get("zones", []):
+        p = z.get("params", {})
+        if p.get("mode") != "groove":
+            continue
+        g = gm.get(p["joint"])
+        if g is None:
+            rows.append(_row("surco", f"{p['joint']} medido", None, "presente", False))
+            continue
+        k, t = z["part"], p["depth_target_final"]
+        rows.append(_row("surco", f"{k} profundidad del surco", g.get("depth"), _fmt_b(t - GROOVE_TOL, t + GROOVE_TOL),
+                         _within(g.get("depth"), t - GROOVE_TOL, t + GROOVE_TOL)))
+        rows.append(_row("surco", f"{k} espesor mínimo en el surco", g.get("thickness_min"),
+                         f"informativo (antes {_n(g.get('thickness_min_before'))})", g.get("thickness_min") is not None,
+                         decides=False))
+        od = g.get("outside_disp_max")
+        rows.append(_row("surco", f"{k} desplazamiento fuera del surco respecto a la retracción sola", od,
+                         f"≤ {DISP_FILE_TOL}", _within(od, None, DISP_FILE_TOL)))
+        fd, fb = g.get("fill_disp_max"), p.get("fill_bound_final")
+        rows.append(_row("surco", f"{k} relleno del surco respecto a la retracción sola", fd,
+                         f"≤ {_n(fb, 4)} (profundidad del surco − objetivo)",
+                         fb is not None and _within(fd, None, fb + DISP_FILE_TOL)))
 
     h = vf.get("height") or {}
     target_h = plan.get("target_height_mm", h.get("target"))
@@ -501,6 +530,28 @@ def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_
                  f"{_n(m.get('file_max_disp'), 4)} | {lim} |")
     L.append("")
 
+    L = S["surcos"] = []
+    if vf.get("grooves"):
+        L += ["## Surcos re-perfilados\n",
+              "Surco declarado en `fit.toml` (`[[fit.groove]]`): se añade material solo por la cara visible para que el "
+              "surco tenga la profundidad objetivo; la cara de atrás y el resto de la pieza quedan donde los deja la "
+              "retracción. Profundidad: mediana por columnas a lo largo del surco, desde la línea entre los dos bordes "
+              "de la ventana. Espesor, medido en la dirección hacia fuera: el mínimo en la ventana y la mediana bajo el "
+              "fondo del surco. Medido sobre la malla de origen escalada (antes) y la del 3MF de salida (después).\n",
+              "Relleno: lo que el fondo sale hacia fuera respecto a la retracción sola; su límite es la profundidad de "
+              "la columna más honda menos el objetivo (decisión del propietario 2026-12-13), así que nunca pasa del "
+              "objetivo ni llega a la cara junto al surco.\n",
+              "| pieza | profundidad antes | objetivo | después (mín.–máx.) | espesor mínimo antes → después | "
+              "espesor bajo el fondo antes → después | relleno (límite) | desplazado fuera del surco |\n"
+              "|---|---|---|---|---|---|---|---|"]
+        for g in vf["grooves"]:
+            L.append(f"| {g['part']} | {_n(g.get('depth_before'))} | {_n(g.get('depth_target'))} | {_n(g.get('depth'))} "
+                     f"({_n(g.get('depth_min'))}–{_n(g.get('depth_max'))}) | {_n(g.get('thickness_min_before'))} → "
+                     f"{_n(g.get('thickness_min'))} | {_n(g.get('thickness_floor_before'))} → "
+                     f"{_n(g.get('thickness_floor'))} | {_n(g.get('fill_disp_max'), 4)} ({_n(g.get('fill_bound'), 4)}) | "
+                     f"{_n(g.get('outside_disp_max'), 4)} |")
+        L.append("")
+
     L = S["fina"] = ["## Zonas finas: cobertura de extrusión\n"]
     L.append("Cobertura: fracción de los puntos que el escalado dejó finos (espesor < 0,42 mm en la geometría "
              "solo escalada, antes del ajuste) que tienen una extrusión de modelo de la misma pieza a menos de "
@@ -579,7 +630,7 @@ def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_
                  f"{'sí' if r['ok'] else 'NO'} | {'sí' if r['decides'] else 'no'} |")
     L.append("")
     annex = ["## Anexo: mediciones\n", "Tablas completas de las que sale el resultado de arriba.\n"]
-    order = ("head", "otras", "impresion"), ("escala", "juntas", "ojos", "malla", "fina", "avisos", "todas")
+    order = ("head", "otras", "impresion"), ("escala", "juntas", "ojos", "malla", "surcos", "fina", "avisos", "todas")
     return "\n".join([x for k in order[0] for x in S[k]] + annex + [x for k in order[1] for x in S[k]])
 
 

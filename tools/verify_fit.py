@@ -35,6 +35,18 @@ assembled poses, and measures:
   so a printed thickened wall still passes within 0.3 mm of the source surface.
   A population taken after the fit (``coverage_remaining_thin``, reported only)
   shrinks as walls become printable and so measures only what is still thin.
+* re-profiled grooves (``reprofile`` zones with ``mode = "groove"``,
+  ``groove_measure``): groove depth (median of the column depths of
+  ``meshops.groove_profile``), the thinnest wall and the wall under the floor
+  along the zone's outward axis, on the scaled source and on the output mesh;
+  and (``groove_displacement``) the largest distance between the output
+  vertices outside the zone's window and the same vertices after the
+  retraction alone (``fit_apply.apply_part`` without the groove zones), i.e.
+  what the fill moved outside the groove (``back_disp_max``: the part of it
+  behind the groove, the face that mates with the next part), and the same
+  distance inside the window (``fill_disp_max``, the fill), which the gate
+  holds to the groove's own bound ``fill_bound_final`` (deepest column depth -
+  target; owner decision 2026-12-13).
 
 Writes ``build/<name>/verify_fit.json``; exits 1 if the gate's evaluation of
 these rows is NO-GO (the G-code side is decided by verify_gcode.py / gate.py).
@@ -53,11 +65,12 @@ import numpy as np
 import trimesh
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fit_apply as FAp  # noqa: E402
 import gate as G  # noqa: E402
 import inspect_3mf as I  # noqa: E402
 import meshops as MO  # noqa: E402
 from bambu_job import sliced_object_ids  # noqa: E402
-from fit_plan import load_inputs, lsq_sphere  # noqa: E402
+from fit_plan import GROOVE_STEP, load_inputs, lsq_sphere  # noqa: E402
 
 THIN_MM = 0.42           # spec: "zonas con espesor final < 0,42 mm"
 COVER_RADIUS = 0.3       # spec: "extrusión a menos de 0,3 mm en su capa"
@@ -395,6 +408,54 @@ def thin_samples(verts: np.ndarray, faces: np.ndarray, to_plate: np.ndarray, thi
 
 
 # --------------------------------------------------------------------------
+# re-profiled grooves
+# --------------------------------------------------------------------------
+
+
+def groove_displacement(zone: dict, verts, faces, out_verts, delta: float, k: float, policy: dict,
+                        other_zones_raw: list, pose) -> dict:
+    """How far the output vertices of a part with a groove zone are from where
+    the retraction alone (``fit_apply.apply_part`` with the part's other zones,
+    ``other_zones_raw``, already in raw coordinates) puts them, in final mm
+    (``k`` = final mm per mesh unit): the largest outside the window
+    (``outside_disp_max``), in the window's footprint behind its inner face
+    (``back_disp_max``) and in the window (``fill_disp_max``, the fill, held to
+    the groove's own bound), and the vertex counts outside and behind. ``verts``
+    / ``out_verts`` are the part's raw source and output vertices; ``pose`` is
+    its assembled pose, in which the zone is given."""
+    ref, _ = FAp.apply_part(verts, faces, delta, k, policy, other_zones_raw)
+    (zr,) = FAp.zones_raw([zone], pose)
+    he = zone["params"]["half_extents_orig"]
+    win = MO.groove_window(verts, zr["center"], zr["along"], zr["outward"], he)
+    _, ea, et, eo = MO.groove_frame(zr["center"], zr["along"], zr["outward"])
+    q = np.asarray(verts, float) - zr["center"]
+    behind = (np.abs(q @ ea) <= he[0]) & (np.abs(q @ et) <= he[1]) & (q @ eo < -he[2])
+    d = np.linalg.norm(np.asarray(out_verts, float) - ref, axis=1) * k
+    return {"outside_disp_max": round(float(d[~win].max(initial=0.0)), 6),
+            "back_disp_max": round(float(d[behind].max(initial=0.0)), 6),
+            "fill_disp_max": round(float(d[win].max(initial=0.0)), 6),
+            "n_outside": int((~win).sum()), "n_behind": int(behind.sum())}
+
+
+def groove_measure(zone: dict, s: float, src_v, src_f, out_v, out_f) -> dict:
+    """Depth, thinnest wall and median wall under the groove floor of a
+    groove zone (``meshops.groove_profile``) on the scaled source mesh and on
+    the output mesh, both in the assembled pose at final scale (the zone is in
+    the assembled pose at original scale; ``s`` = final / original)."""
+    p = zone["params"]
+    win = (np.asarray(zone["center"], float) * s, p["along"], p["outward"],
+           np.asarray(p["half_extents_orig"], float) * s, GROOVE_STEP)
+    b = MO.groove_profile(src_v, src_f, *win)
+    a = MO.groove_profile(out_v, out_f, *win)
+    r = lambda x: None if x is None else round(x, 4)  # noqa: E731
+    return {"part": zone["part"], "joint": p["joint"], "depth_target": p["depth_target_final"],
+            "depth_before": r(b["depth_median"]), "depth": r(a["depth_median"]), "depth_min": r(a["depth_min"]),
+            "depth_max": r(a["depth_max"]), "thickness_min_before": r(b["thickness_min"]),
+            "thickness_min": r(a["thickness_min"]), "thickness_floor_before": r(b["thickness_floor_median"]),
+            "thickness_floor": r(a["thickness_floor_median"]), "columns": int(a["valid"].sum())}
+
+
+# --------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------
 
@@ -605,6 +666,10 @@ def main(argv=None) -> int:
         for z in plan["zones"]:
             if z["part"] != k or z["kind"] != "reprofile":
                 continue
+            if z["params"].get("mode") == "groove":
+                (zr,) = FAp.zones_raw([z], poses[k])
+                in_rz |= MO.groove_window(v0, zr["center"], zr["along"], zr["outward"], z["params"]["half_extents_orig"])
+                continue
             c_raw = I.apply(np.linalg.inv(np.array(poses[k])), np.array([z["center"]]))[0]
             in_rz |= MO.sphere_zone_mask(v0, c_raw, z["radius"], z["params"]["tol_final"] / part_k[k],
                                          z["params"]["falloff_final"] / part_k[k]) > 0
@@ -622,6 +687,25 @@ def main(argv=None) -> int:
             if f in fa:
                 m[f] = fa[f]
         mesh[k] = m
+
+    # ---- re-profiled grooves: depth and thinnest wall, and nothing moved outside the groove
+    grooves = []
+    for z in plan["zones"]:
+        if z["params"].get("mode") != "groove":
+            continue
+        k = z["part"]
+        M = S @ np.array(poses[k])
+        g = groove_measure(z, s, I.apply(M, src[k].verts), src[k].faces, I.apply(M, rt[k].verts), rt[k].faces)
+        others = [x for x in plan["zones"] if x["part"] == k and x["params"].get("mode") != "groove"]
+        g.update(name=nm(k), **groove_displacement(z, src[k].verts, src[k].faces, rt[k].verts, plan["parts"][k]["delta"],
+                                                   part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k]))
+        g["fill_bound"] = z["params"].get("fill_bound_final")
+        grooves.append(g)
+        print(f"  groove {k}: depth {g['depth_before']} -> {g['depth']} (target {g['depth_target']}, columns "
+              f"{g['depth_min']}..{g['depth_max']}), thinnest wall {g['thickness_min_before']} -> {g['thickness_min']}, "
+              f"wall under the floor {g['thickness_floor_before']} -> {g['thickness_floor']}, "
+              f"moved outside the groove {g['outside_disp_max']} (behind it {g['back_disp_max']}), fill "
+              f"{g['fill_disp_max']} (own bound {g['fill_bound']})", file=sys.stderr)
 
     # ---- re-seat: bed-touching parts in the source still at z = 0
     reseat = []
@@ -665,7 +749,7 @@ def main(argv=None) -> int:
 
     vf = {"name": name, "scale": {"written": s, "plan": plan["scale"], "items": item_scales},
           "joints": jrows, "eyes": eyes, "snaps": snaps, "height": height, "mesh": mesh,
-          "reseat": reseat, "thin": thin,
+          "reseat": reseat, "thin": thin, **({"grooves": grooves} if grooves else {}),
           "conventions": {"lengths": "final mm", "source": str(paths["rt"]), "thin_plate_coords": str(paths["sliced"]),
                           "gcode": str(paths["gcode"])}}
     rows = G.evaluate_fit(vf, plan)

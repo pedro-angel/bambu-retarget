@@ -19,6 +19,15 @@ iterates with the height rule ``s = (target_height + d_top + d_bottom) / H_orig`
 to a fixed point, fits the ball / socket spheres and writes ``build/<name>/fit_plan.json``.
 A verified snap_ball joint with total ``bias`` > 0 (fit.toml plus joint) gets an
 enlarge zone on its socket (``snap_zones``); with bias 0 both sides are protected.
+Each ``[[fit.groove]]`` table of fit.toml becomes a ``reprofile`` zone with
+``mode = "groove"`` (``groove_zones``): the groove inside the declared window is
+made ``depth`` deep by adding material on its outward side. A groove zone is
+bounded by its own geometry, not by ``REPROFILE_MAX_DISP`` (owner decision
+2026-12-13): the floor moves out by at most the groove's deepest column minus
+the target depth (``fill_bound_final``), so the fill never passes the target
+and never reaches the face beside the groove; the window's displacement bound
+(``max_disp_final``) is that plus the part's retraction limit
+``max(2 delta, 0.01)``, since the fill is added to the retraction.
 
 Zone coordinates (``center``, ``radius``, ``params.axis``, ``params.down_dir``)
 are in the assembled pose at original scale (poses are rigid, so they equal
@@ -45,7 +54,10 @@ import meshops as MO  # noqa: E402
 
 JOINT_TYPES = ("clearance", "press", "snap_ball", "eye_socket")
 STATUSES = ("verified", "approx", "unverified")
-REPROFILE_MAX_DISP = 0.35  # final mm: displacement limit inside re-profile zones (fit_apply, gate)
+REPROFILE_MAX_DISP = 0.35  # final mm: displacement limit inside eye and snap socket re-profile zones (fit_apply,
+                           # gate); groove zones have their own bound (groove_zones)
+GROOVE_STEP = 0.02         # final mm: ray grid of a groove profile (fit_plan, fit_apply, verify_fit)
+GROOVE_KEYS = ("part", "center_orig", "along", "outward", "half_extents_orig", "depth")
 
 
 def die(msg: str):
@@ -274,6 +286,82 @@ def snap_zones(a: str, b: str, c, R: float, sock: dict, prof: dict, s: float, k_
                            "n_vertices_surface": info["surface"], "n_vertices_blend": info["blend"],
                            "max_disp_final": REPROFILE_MAX_DISP}}
     return zones, {"bias_final": bias, "undercut_scaled_final": round(undercut * s, 4), "undercut_predicted_final": pred}
+
+
+def _vec3(x, what: str) -> list[float]:
+    ok = isinstance(x, list) and len(x) == 3 and all(
+        isinstance(e, (int, float)) and not isinstance(e, bool) and math.isfinite(e) for e in x)
+    if not ok:
+        die(f"{what}: expected a list of 3 numbers, got {x!r}")
+    return [float(e) for e in x]
+
+
+def groove_zones(decls: list, asm: dict, s: float, part_scale: dict, deltas: dict) -> list[dict]:
+    """Zones of the ``[[fit.groove]]`` declarations of fit.toml.
+
+    Each declaration names a part with an assembled pose (``part``), a window
+    in the assembled pose at original scale (``center_orig``, ``along`` = the
+    groove direction, ``outward`` = the visible side, ``half_extents_orig`` =
+    half-sizes along / across / outward, see ``meshops.groove_window``) and the
+    target ``depth`` (final mm, > 0 and below the groove's deepest column).
+    ``meshops.groove_fill`` is run on the part in the assembled pose to check
+    the declaration and predict the fill; the zone is a ``reprofile`` zone with
+    ``mode = "groove"``. Its bound is the groove's own (owner decision
+    2026-12-13; the 0.35 limit of socket re-profiles was set for eye-socket
+    interiors and would stop a groove from reaching its target): the floor moves
+    out by at most ``fill_bound_final`` = deepest column depth - target, which
+    keeps the fill short of the target and of the face beside the groove; the
+    window's displacement bound ``max_disp_final`` adds the part's retraction
+    limit ``max(2 delta, 0.01)`` (``deltas``: final mm per part, as rounded in
+    the plan), since the fill is added to the retraction. Exits naming the
+    declaration on an unknown or missing key, a bad value, a ``groove_fill``
+    refusal or a fill above its bound."""
+    zones = []
+    for i, d in enumerate(decls, 1):
+        what = f"[[fit.groove]] #{i}"
+        if not isinstance(d, dict):
+            die(f"{what}: expected a table")
+        extra = sorted(set(d) - set(GROOVE_KEYS))
+        if extra:
+            die(f"{what}: unknown key {extra[0]!r} (expected {', '.join(GROOVE_KEYS)})")
+        miss = [k for k in GROOVE_KEYS if k not in d]
+        if miss:
+            die(f"{what}: missing {', '.join(miss)}")
+        key = d["part"]
+        if key not in asm:
+            die(f"{what}: part {key!r} has no assembled pose")
+        c = _vec3(d["center_orig"], f"{what} center_orig")
+        al = _vec3(d["along"], f"{what} along")
+        ou = _vec3(d["outward"], f"{what} outward")
+        he = _vec3(d["half_extents_orig"], f"{what} half_extents_orig")
+        if min(he) <= 0:
+            die(f"{what}: half_extents_orig must be positive, got {he}")
+        dep = d["depth"]
+        if isinstance(dep, bool) or not isinstance(dep, (int, float)) or not math.isfinite(dep) or dep <= 0:
+            die(f"{what}: depth must be a positive number (final mm), got {dep!r}")
+        k = s * part_scale[key]
+        m = asm[key]
+        try:
+            _, ea, _, eo = MO.groove_frame(c, al, ou)
+            _, info = MO.groove_fill(m.vertices, m.faces, c, al, ou, he, dep / k, GROOVE_STEP / k)
+        except ValueError as e:
+            die(f"{what} on part {key}: {e}")
+        fill = info["fill_max"] * k
+        bound = info["depth_before"]["max"] * k - dep
+        if fill > bound + 1e-9:
+            die(f"{what} on part {key}: a groove {dep:g} deep moves its floor by {fill:.5f} mm, above its own bound "
+                f"{bound:.5f} (deepest column {info['depth_before']['max'] * k:.4f} - target; final mm)")
+        lim = max(2 * round(float(deltas[key]), 5), 0.01)
+        zones.append({"part": key, "kind": "reprofile", "center": c,
+                      "params": {"joint": f"{key} groove", "mode": "groove", "along": ea.tolist(), "outward": eo.tolist(),
+                                 "half_extents_orig": he, "depth_target_final": float(dep),
+                                 "depth_scaled_final": {q: round(x * k, 4) for q, x in info["depth_before"].items()},
+                                 "thickness_min_scaled_final": None if info["thickness_min_before"] is None
+                                 else round(info["thickness_min_before"] * k, 4),
+                                 "fill_max_final": round(fill, 4), "n_vertices_moved": info["moved"],
+                                 "columns": info["columns"], "fill_bound_final": round(bound, 5),
+                                 "max_disp_final": round(bound + lim, 5)}})
+    return zones
 
 
 # --------------------------------------------------------------------------
@@ -518,6 +606,8 @@ def main(argv=None) -> int:
                                      "tol_final": tol, "falloff_final": fall,
                                      "max_disp_final": REPROFILE_MAX_DISP}})
 
+    zones += groove_zones(fit.get("groove", []), asm, s, part_scale, {k: v["delta"] for k, v in parts_out.items()})
+
     jrows = []
     for i, j in enumerate(joints):
         g = gaps.get(i)
@@ -568,6 +658,13 @@ def main(argv=None) -> int:
               f"rim {sp['socket_profile']['theta_rim_deg']} deg, undercut/lip orig {sp['undercut_orig']}"
               + (f", bias {sp['bias_final']}: undercut final {sp['undercut_scaled_final']} -> "
                  f"{sp['undercut_predicted_final']} predicted" if "bias_final" in sp else ""))
+    for z in zones:
+        p = z["params"]
+        if p.get("mode") == "groove":
+            print(f"  groove {z['part']}: depth {p['depth_scaled_final']['median']} -> {p['depth_target_final']} final, "
+                  f"floor moves up to {p['fill_max_final']} mm (own bound {p['fill_bound_final']}; window "
+                  f"{p['max_disp_final']} with the retraction), thinnest wall "
+                  f"{p['thickness_min_scaled_final']} mm, {p['n_vertices_moved']} vertices")
     print(f"wrote {out}", file=sys.stderr)
     return 0
 

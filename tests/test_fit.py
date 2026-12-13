@@ -766,3 +766,183 @@ def test_snap_zones_fail_loudly_when_the_bias_does_not_reach_the_mouth(monkeypat
     with pytest.raises(SystemExit) as ex:
         FP.snap_zones("A", "B", c, R, sock, prof, 0.5, 0.5, fit, j, mesh)
     assert "A-B" in str(ex.value.code) and "mouth" in str(ex.value.code)
+
+
+# ------------------------------------------------------------------ groove re-profile
+
+GROOVE = dict(center=[0.0, -1.1, 0.0], along=[1.0, 0, 0], outward=[0, -1.0, 0], half_extents=[3.4, 0.9, 0.8])
+OUT = np.array([0, -1.0, 0])
+
+
+def test_groove_profile_depth_and_thickness(strap):
+    v, f = strap(tilt=0.1)
+    pr = MO.groove_profile(v, f, step=0.02, **GROOVE)
+    assert pr["ends_clear"] and pr["valid"].sum() > 100
+    # depth is measured from the chord between the window's across edges, so the tilted front does not count
+    assert np.allclose(pr["column_depth"][pr["valid"]], 1.15, atol=0.005)
+    assert pr["depth_median"] == pytest.approx(1.15, abs=0.005)
+    # wall thickness along the outward axis, first to second hit: the floor at z = -0.15 is the thinnest
+    assert pr["thickness_min"] == pytest.approx(0.55 - 0.1 * 0.15, abs=0.005)
+
+
+def test_groove_fill_sets_the_depth_and_moves_only_the_front(strap):
+    v, f = strap()
+    disp, info = MO.groove_fill(v, f, depth=0.5, step=0.02, **GROOVE)
+    v1 = v + disp[:, None] * OUT
+    assert MO.flipped_faces(v, v1, f).sum() == 0
+    assert MO.new_crossings(v, v1, f) == set()
+    win = MO.groove_window(v, **GROOVE)
+    assert not disp[~win].any()                       # nothing outside the window moves
+    assert not disp[v[:, 1] == 0].any()               # the back face stays
+    lips = (np.abs(np.abs(v[:, 2]) - 0.6) < 1e-9) & (v[:, 1] < 0)
+    assert np.abs(disp[lips]).max() < 1e-9            # lips stay: same position and width at the face
+    assert (disp >= 0).all()                          # material is only added, along the outward axis
+    pr = MO.groove_profile(v1, f, step=0.02, **GROOVE)
+    assert np.allclose(pr["column_depth"][pr["valid"]], 0.5, atol=0.005)
+    assert pr["thickness_min"] == pytest.approx(1.2, abs=0.005)
+    assert info["fill_max"] == pytest.approx(0.65, abs=0.005)
+    assert info["depth_before"]["median"] == pytest.approx(1.15, abs=0.005)
+    assert info["moved"] == int((disp > 0).sum())
+
+
+@pytest.mark.parametrize("change, depth, match", [
+    (dict(half_extents=[2.0, 0.9, 0.8]), 0.5, "beyond"),          # the part (and its groove) continues past the window
+    ({}, 1.2, "already"),                                          # nothing to fill
+    (dict(center=[0.0, -1.3, 0.0], half_extents=[3.4, 0.9, 0.5]), 0.5, "inner face"),  # floor behind the fixed plane
+    (dict(center=[0.0, -0.8, 0.0]), 0.5, "outer face"),            # the front sticks out of the window
+    (dict(half_extents=[3.4, 2.5, 0.8]), 0.5, "no complete column"),  # the across edges are off the part
+])
+def test_groove_fill_fails_loudly(strap, change, depth, match):
+    v, f = strap()
+    with pytest.raises(ValueError, match=match):
+        MO.groove_fill(v, f, depth=depth, step=0.02, **(GROOVE | change))
+
+
+def groove_decl(**kw):
+    d = {"part": "B", "center_orig": [0.0, -1.1, 0.0], "along": [1.0, 0, 0], "outward": [0, -1.0, 0],
+         "half_extents_orig": [3.4, 0.9, 0.8], "depth": 0.9}
+    d.update(kw)
+    return d
+
+
+def test_groove_zone_from_declaration(strap):
+    v, f = strap()
+    asm = {"B": trimesh.Trimesh(v, f, process=False)}
+    (z,) = FP.groove_zones([groove_decl()], asm, 1.0, {"B": 1.0}, {"B": 0.0})
+    assert z["part"] == "B" and z["kind"] == "reprofile" and "radius" not in z
+    assert z["center"] == [0.0, -1.1, 0.0]
+    p = z["params"]
+    assert p["mode"] == "groove" and p["joint"] == "B groove"
+    assert p["along"] == [1.0, 0.0, 0.0] and p["outward"] == [0.0, -1.0, 0.0]
+    assert p["half_extents_orig"] == [3.4, 0.9, 0.8] and p["depth_target_final"] == 0.9
+    # the groove's own bound (owner decision 2026-12-13): the floor moves out by at most its deepest column's
+    # depth minus the target; the window's displacement bound adds the part's retraction limit max(2 delta, 0.01)
+    assert p["fill_bound_final"] == pytest.approx(1.15 - 0.9, abs=0.005)
+    assert p["max_disp_final"] == pytest.approx(p["fill_bound_final"] + 0.01, abs=1e-9)
+    assert p["depth_scaled_final"]["median"] == pytest.approx(1.15, abs=0.005)
+    assert p["thickness_min_scaled_final"] == pytest.approx(0.55, abs=0.005)
+    assert p["fill_max_final"] == pytest.approx(0.25, abs=0.005)
+    # lengths of the declaration are original mm; depth and fill are final mm
+    p2 = FP.groove_zones([groove_decl(depth=0.4)], asm, 0.5, {"B": 1.0}, {"B": 0.02})[0]["params"]
+    assert p2["depth_scaled_final"]["median"] == pytest.approx(0.575, abs=0.003)
+    assert p2["fill_max_final"] == pytest.approx(0.175, abs=0.003)
+    assert p2["fill_bound_final"] == pytest.approx(0.175, abs=0.003)
+    assert p2["max_disp_final"] == pytest.approx(p2["fill_bound_final"] + 0.04, abs=1e-9)
+
+
+def test_groove_zone_is_not_held_to_the_socket_limit(strap):
+    # a fill of 1.15 - 0.5 = 0.65 exceeds the 0.35 re-profile limit of eye and snap sockets; a groove zone is
+    # bounded by its own depth minus the target instead
+    v, f = strap()
+    asm = {"B": trimesh.Trimesh(v, f, process=False)}
+    (z,) = FP.groove_zones([groove_decl(depth=0.5)], asm, 1.0, {"B": 1.0}, {"B": 0.0})
+    p = z["params"]
+    assert p["fill_max_final"] == pytest.approx(0.65, abs=0.005) and p["fill_max_final"] > FP.REPROFILE_MAX_DISP
+    assert p["fill_max_final"] <= p["fill_bound_final"] + 1e-9
+    assert p["fill_bound_final"] == pytest.approx(0.65, abs=0.005)
+
+
+@pytest.mark.parametrize("decl, match", [
+    (groove_decl(radius=1.0), "unknown key"),
+    ({k: v for k, v in groove_decl().items() if k != "depth"}, "missing"),
+    (groove_decl(part="C"), "no assembled pose"),
+    (groove_decl(along=[0, 1.0, 0]), "parallel"),
+    (groove_decl(half_extents_orig=[3.4, 0.0, 0.8]), "half_extents_orig"),
+    (groove_decl(depth="0.5"), "depth"),
+    (groove_decl(center_orig=[0.0, 1.0]), "center_orig"),
+    (groove_decl(half_extents_orig=[2.0, 0.9, 0.8]), "beyond"),
+    (groove_decl(depth=-0.1), "depth must be a positive"),  # past flush: the fill would stand out of the face
+    (groove_decl(depth=0.0), "depth must be a positive"),   # flush: no groove left
+    (groove_decl(depth=1.2), "already at most 1.2 deep"),   # deeper than the groove: nothing to fill
+    (groove_decl(depth=1.15 + 1e-6), "already"),             # as deep as its deepest column
+])
+def test_groove_zone_rejects(strap, decl, match):
+    v, f = strap()
+    asm = {"B": trimesh.Trimesh(v, f, process=False)}
+    with pytest.raises(SystemExit) as ex:
+        FP.groove_zones([decl], asm, 1.0, {"B": 1.0}, {"B": 0.0})
+    msg = str(ex.value.code)
+    assert msg.startswith("fit_plan: ") and "\n" not in msg
+    assert __import__("re").search(match, msg), msg
+
+
+def test_apply_part_groove_adds_to_the_retraction_and_nothing_else(strap):
+    import fit_apply as FAp
+
+    v, f = strap()
+    rot = trimesh.transformations.rotation_matrix(0.7, [0.3, 0.2, 1.0])
+    rot[:3, 3] = [5.0, -2.0, 1.0]
+    asm_v = trimesh.transform_points(v, rot)          # the declaration and the plan's zone are in the assembled pose
+    decl = groove_decl(center_orig=trimesh.transform_points([GROOVE["center"]], rot)[0].tolist(),
+                       along=(rot[:3, :3] @ GROOVE["along"]).tolist(), outward=(rot[:3, :3] @ OUT).tolist())
+    (z,) = FP.groove_zones([decl], {"B": trimesh.Trimesh(asm_v, f, process=False)}, 1.0, {"B": 1.0}, {"B": 0.01})
+    zr = FAp.zones_raw([z], rot)
+    assert np.allclose(zr[0]["center"], [0.0, -1.1, 0.0]) and np.allclose(zr[0]["outward"], OUT)
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    ref, _ = FAp.apply_part(v, f, 0.01, 1.0, fit, [])
+    out, st = FAp.apply_part(v, f, 0.01, 1.0, fit, zr)
+    win = MO.groove_window(v, **GROOVE)
+    assert np.array_equal(out[~win], ref[~win])        # outside the window: the retraction alone
+    pr = MO.groove_profile(out, f, step=0.02, **GROOVE)
+    assert pr["depth_median"] == pytest.approx(0.9, abs=0.005)
+    assert st["flipped"] == 0 and st["limit_ok"]
+    assert 0.24 - 0.002 <= st["max_disp_reprofile"] <= 0.25  # fill 0.25 out, the floor's retraction 0.01 in
+    assert st["max_disp_outside_reprofile"] <= 0.02 + 1e-9
+    g = st["groove"]["B groove"]
+    assert g["moved"] > 0 and g["new_crossings"] == 0
+    assert g["fill_max"] == pytest.approx(0.25, abs=0.005)
+
+
+def test_apply_part_groove_fill_above_the_socket_limit_within_its_own_bound(strap):
+    import fit_apply as FAp
+
+    v, f = strap()
+    (z,) = FP.groove_zones([groove_decl(depth=0.5)], {"B": trimesh.Trimesh(v, f, process=False)}, 1.0, {"B": 1.0},
+                           {"B": 0.01})
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    out, st = FAp.apply_part(v, f, 0.01, 1.0, fit, FAp.zones_raw([z], np.eye(4)))
+    assert st["flipped"] == 0 and st["groove"]["B groove"]["new_crossings"] == 0
+    assert st["max_disp_reprofile"] > FP.REPROFILE_MAX_DISP and st["limit_ok"]
+    assert st["limit_reprofile"] == z["params"]["max_disp_final"]
+    pr = MO.groove_profile(out, f, step=0.02, **GROOVE)
+    assert pr["depth_median"] == pytest.approx(0.5, abs=0.005)
+
+
+def test_apply_part_holds_each_zone_to_its_own_bound(strap):
+    import fit_apply as FAp
+
+    v, f = strap()
+    (z,) = FP.groove_zones([groove_decl(depth=0.5)], {"B": trimesh.Trimesh(v, f, process=False)}, 1.0, {"B": 1.0},
+                           {"B": 0.01})
+    z["params"]["max_disp_final"] = 0.6         # below the fill of 0.65
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    _, st = FAp.apply_part(v, f, 0.01, 1.0, fit, FAp.zones_raw([z], np.eye(4)))
+    assert not st["limit_ok"] and st["limit_reprofile"] == 0.6
+
+
+def test_apply_part_reprofile_limit_without_zones_is_the_socket_limit(strap):
+    import fit_apply as FAp
+
+    v, f = strap()
+    _, st = FAp.apply_part(v, f, 0.01, 1.0, {"thin_guard": 0.22, "thin_ramp": 0.05}, [])
+    assert st["limit_reprofile"] == FP.REPROFILE_MAX_DISP

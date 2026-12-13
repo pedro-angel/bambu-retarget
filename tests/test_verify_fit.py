@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import trimesh
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -199,3 +200,54 @@ def test_thin_coverage_population_fixed_on_source():
     none = V.thin_coverage(v, f, v, f, I4, I4, gcode, rng=np.random.default_rng(0))
     assert abs(none["coverage"] - fit["coverage"]) < 0.02
     assert abs(none["coverage_remaining_thin"] - 0.5) < 0.03
+
+
+# ------------------------------------------------------------------ groove re-profile
+
+
+def test_groove_measure_before_and_after(strap):
+    import meshops as MO
+
+    v, f = strap()
+    he = [3.4, 0.9, 0.8]
+    disp, _ = MO.groove_fill(v, f, [0.0, -1.1, 0.0], [1.0, 0, 0], [0, -1.0, 0], he, 0.5, 0.02)
+    out = v + disp[:, None] * np.array([0, -1.0, 0])
+    s = 0.5  # the zone is in original mm; the measured meshes are at final scale
+    zone = {"part": "B", "kind": "reprofile", "center": [0.0, -1.1, 0.0],
+            "params": {"mode": "groove", "joint": "B groove", "along": [1.0, 0, 0], "outward": [0, -1.0, 0],
+                       "half_extents_orig": he, "depth_target_final": 0.25}}
+    g = V.groove_measure(zone, s, v * s, f, out * s, f)
+    assert g["part"] == "B" and g["depth_target"] == 0.25
+    assert g["depth_before"] == pytest.approx(1.15 * s, abs=0.005)
+    assert g["depth"] == pytest.approx(0.5 * s, abs=0.005)
+    assert g["depth_min"] <= g["depth"] <= g["depth_max"]
+    assert g["thickness_min_before"] == pytest.approx(0.55 * s, abs=0.005)
+    assert g["thickness_min"] == pytest.approx(1.2 * s, abs=0.005)
+    assert g["thickness_floor_before"] == pytest.approx(0.55 * s, abs=0.005)
+    assert g["thickness_floor"] == pytest.approx(1.2 * s, abs=0.005)
+    assert g["columns"] > 100
+
+
+def test_groove_displacement_against_the_retraction_alone(strap):
+    import fit_apply as FAp
+    import fit_plan as FP
+    import trimesh
+
+    v, f = strap()
+    pose = np.eye(4)
+    pose[:3, 3] = [1.0, 2.0, 3.0]                     # the zone is in the assembled pose
+    asm = {"B": trimesh.Trimesh(trimesh.transform_points(v, pose), f, process=False)}
+    decl = {"part": "B", "center_orig": [1.0, 0.9, 3.0], "along": [1.0, 0, 0], "outward": [0, -1.0, 0],
+            "half_extents_orig": [3.4, 0.9, 0.8], "depth": 0.5}
+    (z,) = FP.groove_zones([decl], asm, 1.0, {"B": 1.0}, {"B": 0.01})
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    out, _ = FAp.apply_part(v, f, 0.01, 1.0, fit, FAp.zones_raw([z], pose))
+    k = 1.0                                           # final mm per mesh unit, as in apply_part above
+    d = V.groove_displacement(z, v, f, out, 0.01, k, fit, [], pose)
+    assert d["outside_disp_max"] == 0.0 and d["back_disp_max"] == 0.0
+    assert d["n_outside"] > 0 and d["n_behind"] > 0
+    assert d["fill_disp_max"] == pytest.approx(0.65 * k, abs=0.005)
+    moved = out.copy()
+    back = np.flatnonzero((v[:, 1] == 0) & (np.abs(v[:, 2]) < 0.5) & (np.abs(v[:, 0]) < 1.0))
+    moved[back[0]] += [0.0, 0.002, 0.0]                # a back-face vertex behind the window
+    assert V.groove_displacement(z, v, f, moved, 0.01, k, fit, [], pose)["back_disp_max"] == pytest.approx(0.002)
