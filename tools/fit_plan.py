@@ -403,16 +403,15 @@ def thicken_zones(decls: list, asm: dict, s: float, part_scale: dict, deltas: di
     ``meshops.thicken_fill`` is run on the part in the assembled pose; the
     clearance of the window region (``meshops.window_clearance``) to each
     declared neighbour, in the assembled pose at scaled-only geometry, is
-    measured before and after; where the thickening brings the region closer,
-    the result must not intersect the neighbour nor come closer than its
-    declared minimum (the clearance of the final geometry, retraction
-    included, is checked by ``fit_apply.thicken_clearance``). The zone is a ``reprofile`` zone with ``mode =
+    measured before and after (a prediction: the retraction comes later). The
+    thickening must not make the region intersect a neighbour; the declared
+    minimum clearance is checked on the final geometry, retraction included,
+    by ``fit_apply.thicken_clearance``. The zone is a ``reprofile`` zone with ``mode =
     "thicken"``; its bound is the amount (``fill_bound_final``), and the
     window's displacement bound ``max_disp_final`` adds the part's retraction
     limit ``max(2 delta, 0.01)``. Exits naming the declaration on an unknown
     or missing key, a bad value, a ``thicken_fill`` refusal, or a neighbour the
-    thickened region would intersect or come closer to than its declared
-    minimum clearance."""
+    thickened region would intersect."""
     zones = []
     for i, d in enumerate(decls, 1):
         what = f"[[fit.thicken]] #{i}"
@@ -442,15 +441,10 @@ def thicken_zones(decls: list, asm: dict, s: float, part_scale: dict, deltas: di
         before = MO.window_clearance(m.vertices, m.faces, c, al, ou, he, others, GROOVE_STEP / k) if others else {}
         after = MO.window_clearance(moved, m.faces, c, al, ou, he, others, GROOVE_STEP / k) if others else {}
         tol = 1e-9 * float(np.ptp(m.vertices, 0).max())
-        for nb, x in mc.items():
-            if after[nb] >= before[nb] - tol:
-                continue  # not brought closer by the thickening: fit_apply checks the final geometry
-            if after[nb] < 0:
+        for nb in mc:
+            if after[nb] < 0 and after[nb] < before[nb] - tol:
                 die(f"{what} on part {key}: the thickened region intersects {nb} (signed distance "
                     f"{after[nb] * k:.4f} mm, final)")
-            if after[nb] * k < x - 1e-9:
-                die(f"{what} on part {key}: neighbour {nb}: the thickened region would come {after[nb] * k:.4f} mm "
-                    f"from it (now {before[nb] * k:.4f}), below its declared minimum clearance {x:g} (final mm)")
         lim = max(2 * round(float(deltas[key]), 5), 0.01)
         zones.append({"part": key, "kind": "reprofile", "center": c,
                       "params": {"joint": f"{key} thicken", "mode": "thicken", "along": ea.tolist(),

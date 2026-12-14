@@ -1157,7 +1157,6 @@ def test_thicken_zone_from_declaration():
     (thicken_decl(min_clearance={"N": -0.1}), "min_clearance"),
     (thicken_decl(min_clearance=[0.1]), "min_clearance"),
     (thicken_decl(half_extents_orig=[2.2, 1.5, 0.95]), "sides"),
-    (thicken_decl(min_clearance={"N": 0.45}), "N.*0.4.*below its declared minimum clearance 0.45"),
     (thicken_decl(amount=1.0), "intersects N"),                   # the front would pass through the cube
 ])
 def test_thicken_zone_rejects(decl, match):
@@ -1168,16 +1167,15 @@ def test_thicken_zone_rejects(decl, match):
     assert __import__("re").search(match, msg), msg
 
 
-def test_thicken_zone_leaves_a_clearance_it_does_not_reduce_to_the_final_check():
-    # a neighbour behind the part: the thickening moves the front away from it, so the plan does not refuse even
-    # though the scaled source is closer than the declared minimum (the retraction may open it; fit_apply decides)
-    asm = thicken_asm()
-    asm["N"] = trimesh.Trimesh(asm["N"].vertices + [0.0, 3.5, 0.0], asm["N"].faces, process=False)
-    (z,) = FP.thicken_zones([thicken_decl(min_clearance={"N": 5.0})], asm, 1.0, {"B": 1.0, "N": 1.0},
+def test_thicken_zone_leaves_the_minimum_clearance_to_the_final_check():
+    # the scaled source comes before the retraction, so its clearances are not the final ones: the plan predicts
+    # (0.9 -> 0.4 here, below the declared 0.45) and refuses only an intersection; fit_apply.thicken_clearance
+    # decides the minimum on the final geometry
+    (z,) = FP.thicken_zones([thicken_decl(min_clearance={"N": 0.45})], thicken_asm(), 1.0, {"B": 1.0, "N": 1.0},
                             {"B": 0.0, "N": 0.0})
     p = z["params"]
-    assert p["clearance_predicted_final"]["N"] >= p["clearance_before_final"]["N"] - 1e-9
-    assert p["clearance_before_final"]["N"] < 5.0
+    assert p["clearance_before_final"]["N"] == pytest.approx(0.9, abs=1e-4)
+    assert p["clearance_predicted_final"]["N"] == pytest.approx(0.4, abs=1e-4)
 
 
 def test_final_thicken_clearance_measures_and_refuses():
