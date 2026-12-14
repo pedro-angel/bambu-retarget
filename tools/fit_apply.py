@@ -29,11 +29,18 @@ falloff, added to the retraction. A reprofile zone with ``mode = "groove"``
 (fit.toml ``[[fit.groove]]``) does not reduce the retraction; the displacement
 of ``meshops.groove_fill`` (along the zone's outward axis, inside its window)
 is added to it, so outside the window every vertex is where the retraction
-alone puts it. Each re-profile zone holds the vertices in it to its own
-``max_disp_final`` (the smallest where zones overlap): ``REPROFILE_MAX_DISP``
-for socket zones, the groove's own bound for groove zones (owner decision
-2026-12-13, see ``fit_plan.groove_zones``); ``limit_reprofile`` reports the
-largest bound of the part's zones (``REPROFILE_MAX_DISP`` without zones).
+alone puts it. A reprofile zone with ``mode = "thicken"`` (fit.toml
+``[[fit.thicken]]``) works the same way with ``meshops.thicken_fill`` (the
+part made thicker on its outward side). After the fills, a flip repair that
+moves any vertex outside the windows stops the run, as do flipped triangles
+and new edge-triangle crossings; a thicken zone's region that intersects a
+declared neighbour, or comes closer to it than its ``min_clearance``, on the
+final geometry of both (``thicken_clearance``), stops it too. Each re-profile zone holds the vertices in it
+to its own ``max_disp_final`` (the smallest where zones overlap):
+``REPROFILE_MAX_DISP`` for socket zones, the groove's own bound for groove
+zones (owner decision 2026-12-13, see ``fit_plan.groove_zones``), amount plus
+retraction limit for thicken zones; ``limit_reprofile`` reports the largest
+bound of the part's zones (``REPROFILE_MAX_DISP`` without zones).
 Final-mm lengths become mesh units by dividing by ``s`` and the
 part's own uniform transform scale.
 """
@@ -51,7 +58,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inspect_3mf as I  # noqa: E402
 import meshops as MO  # noqa: E402
-from fit_plan import GROOVE_STEP, REPROFILE_MAX_DISP, check_component_scale, load_inputs, rigid_scale  # noqa: E402
+from fit_plan import (GROOVE_STEP, REPROFILE_MAX_DISP, WINDOW_MODES, check_component_scale, load_inputs,  # noqa: E402
+                      rigid_scale)
 
 
 def die(msg: str):
@@ -71,10 +79,12 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
     w_zone = np.ones(len(vm))
     in_reprofile = np.zeros(len(vm), bool)
     lim_rz = np.full(len(vm), np.inf)  # each re-profile zone's own bound on its vertices (smallest where they overlap)
+    in_window = np.zeros(len(vm), bool)
     for z in zones_raw:
-        if z["params"].get("mode") == "groove":  # added to the retraction, which it does not reduce
+        if z["params"].get("mode") in WINDOW_MODES:  # added to the retraction, which it does not reduce
             win = MO.groove_window(vm, z["center"], z["along"], z["outward"], z["params"]["half_extents_orig"])
             in_reprofile |= win
+            in_window |= win
             lim_rz[win] = np.minimum(lim_rz[win], float(z["params"]["max_disp_final"]))
             continue
         mask = MO.sphere_zone_mask(vm, z["center"], z["radius"], z["params"]["tol_final"] / k,
@@ -89,20 +99,24 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
     else:
         v1, rinfo = vm.copy(), {"faces_fixed": 0, "flip_rounds": 0, "capped": 0}
     socket_moved = np.zeros(len(vm), bool)
-    grooves, fill = {}, np.zeros_like(vm)
+    grooves, thickened, fill = {}, {}, np.zeros_like(vm)
     for z in zones_raw:
         if z["kind"] != "reprofile":
             continue
         p = z["params"]
-        if p.get("mode") == "groove":
-            # the groove floor moves along the zone's outward axis; added to the retraction
+        if p.get("mode") in WINDOW_MODES:
+            # the groove floor / the thickened front moves along the zone's outward axis; added to the retraction
             try:
-                g, gi = MO.groove_fill(vm, fo, z["center"], z["along"], z["outward"], p["half_extents_orig"],
-                                       p["depth_target_final"] / k, GROOVE_STEP / k)
+                if p["mode"] == "groove":
+                    g, gi = MO.groove_fill(vm, fo, z["center"], z["along"], z["outward"], p["half_extents_orig"],
+                                           p["depth_target_final"] / k, GROOVE_STEP / k)
+                else:
+                    g, gi = MO.thicken_fill(vm, fo, z["center"], z["along"], z["outward"], p["half_extents_orig"],
+                                            p["amount_final"] / k, p["blend_final"] / k, GROOVE_STEP / k)
             except ValueError as e:
-                die(f"groove zone {p['joint']}: {e}")
+                die(f"{p['mode']} zone {p['joint']}: {e}")
             fill += g[:, None] * MO.groove_frame(z["center"], z["along"], z["outward"])[3]
-            grooves[p["joint"]] = (z, g, gi)
+            (grooves if p["mode"] == "groove" else thickened)[p["joint"]] = (z, g, gi)
             continue
         if p.get("mode") == "enlarge":
             # snap-ball bias: the socket surface with its mouth moves radially by the bias, added to the
@@ -130,12 +144,24 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
         ok = np.isfinite(tgt)
         v1[ok] = z["center"] + q[ok] * (tgt[ok] / r[ok])[:, None]
         socket_moved |= ok & (np.abs(tgt - r) > 1e-12)
-    gst = {}
-    if grooves:
+    gst, tst = {}, {}
+    if grooves or thickened:
         before_fill = MO.fix_flips(vm, v1, fo)[0]  # what the retraction (and sockets) alone give
         v1 = v1 + fill
     v2, rounds, touched = MO.fix_flips(vm, v1, fo)
     flipped = int(MO.flipped_faces(vm, v2, fo).sum())
+    if grooves or thickened:
+        # nothing outside the windows (nor behind their inner faces) moves: the flip repair after the fill may not
+        # reach out of them
+        off = np.linalg.norm(v2[~in_window] - before_fill[~in_window], axis=1).max(initial=0.0) * k
+        if off > 1e-9:
+            die(f"the flip repair after the window fill moved vertices outside the windows by {off:.3g} mm")
+    for jid, (z, g, gi) in thickened.items():
+        tst[jid] = {"moved": int((g > 0).sum()), "fill_max": round(gi["fill_max"] * k, 5),
+                    "amount": z["params"]["amount_final"], "blend": z["params"]["blend_final"],
+                    "stretch_from_orig": round(gi["stretch_from"], 5), "front_rays": gi["front_rays"],
+                    # crossings the fills added to the retracted mesh (pairs they did not move are not counted)
+                    "new_crossings": len(MO.new_crossings(before_fill, v2, fo))}
     for jid, (z, g, gi) in grooves.items():
         p = z["params"]
         after = MO.groove_profile(v2, fo, z["center"], z["along"], z["outward"], p["half_extents_orig"], GROOVE_STEP / k)
@@ -169,7 +195,30 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
           "topology_same": bool(out.shape == np.asarray(verts).shape)}
     if gst:
         st["groove"] = gst
+    if tst:
+        st["thicken"] = tst
     return out, st
+
+
+def thicken_clearance(zone: dict, s: float, verts, faces, others: dict) -> dict:
+    """Signed clearance of a thicken zone's region to each declared neighbour
+    on the final geometry: ``verts`` = the part's output vertices in the
+    assembled pose at final scale, ``others`` = {key: (vertices, faces)} of
+    the neighbours' outputs in the same frame (``meshops.window_clearance``,
+    window = the zone's, scaled by ``s``). Exits if the region intersects a
+    neighbour or comes closer than its declared ``min_clearance``.
+    Returns {key: final mm}."""
+    p = zone["params"]
+    win = (np.asarray(zone["center"], float) * s, p["along"], p["outward"], [float(x) * s for x in p["half_extents_orig"]])
+    got = MO.window_clearance(verts, faces, *win, others, GROOVE_STEP) if others else {}
+    for nb, x in p["min_clearance"].items():
+        if got[nb] < 0:
+            die(f"thicken zone {p['joint']}: the thickened region intersects {nb} (signed distance {got[nb]:.4f} mm, "
+                "final geometry)")
+        if got[nb] < x - 1e-9:
+            die(f"thicken zone {p['joint']}: neighbour {nb}: the thickened region comes {got[nb]:.4f} mm from it, "
+                f"below its declared minimum clearance {x:g} (final mm, final geometry)")
+    return {nb: round(float(x), 4) for nb, x in got.items()}
 
 
 def zones_raw(zones: list, pose) -> list:
@@ -309,9 +358,10 @@ def main(argv=None) -> int:
             die(f"part {key}: override has {len(out)} vertices, mesh has {len(p.verts)}")
         if st["flipped"]:
             die(f"part {key}: {st['flipped']} flipped triangles remain")
-        for jid, g in st.get("groove", {}).items():
-            if g["new_crossings"]:
-                die(f"part {key}: groove zone {jid} left {g['new_crossings']} new edge-triangle crossings")
+        for mode in WINDOW_MODES:
+            for jid, g in st.get(mode, {}).items():
+                if g["new_crossings"]:
+                    die(f"part {key}: {mode} zone {jid} left {g['new_crossings']} new edge-triangle crossings")
         np.save(odir / f"{p.part_id}.npy", out.astype(np.float64))
         st.update(written=True, mesh_id=p.part_id, source=pp["source"], part_scale=ps)
         report["parts"][key] = st
@@ -322,6 +372,23 @@ def main(argv=None) -> int:
             print(f"        {jid}: depth {g['depth_before']} -> {g['depth_after']} (target {g['depth_target']}), thinnest "
                   f"wall {g['thickness_min_before']} -> {g['thickness_min_after']}, fill max {g['fill_max']}, "
                   f"{g['moved']} vertices, new crossings {g['new_crossings']}")
+        for jid, g in st.get("thicken", {}).items():
+            print(f"        {jid}: {g['amount']} mm outward (blend {g['blend']}), fill max {g['fill_max']}, "
+                  f"{g['moved']} vertices, new crossings {g['new_crossings']}")
+    for z in (z for z in plan["zones"] if z["params"].get("mode") == "thicken"):
+        S = np.diag([s, s, s, 1.0])
+
+        def final(key):  # output vertices (or the source's where none is written), assembled pose, final mm
+            v = np.load(odir / f"{allparts[key].part_id}.npy") if report["parts"].get(key, {}).get("written") \
+                else allparts[key].verts
+            return I.apply(S @ np.array(poses[key], float), v), allparts[key].faces
+        for nb in z["params"]["min_clearance"]:
+            if nb not in allparts or nb not in poses:
+                die(f"thicken zone {z['params']['joint']}: neighbour {nb} has no mesh or no pose")
+        got = thicken_clearance(z, s, *final(z["part"]), {nb: final(nb) for nb in z["params"]["min_clearance"]})
+        report["parts"][z["part"]]["thicken"][z["params"]["joint"]]["clearance_final"] = got
+        print(f"        {z['params']['joint']}: clearance " + ", ".join(
+            f"{nb} {x} (min {z['params']['min_clearance'][nb]})" for nb, x in got.items()))
     (build / "fit_apply.json").write_text(json.dumps(report, indent=1))
     bad = [k for k, v in report["parts"].items() if v.get("written") and not v["limit_ok"]]
     if bad:

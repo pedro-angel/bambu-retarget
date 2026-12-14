@@ -28,6 +28,12 @@ the target depth (``fill_bound_final``), so the fill never passes the target
 and never reaches the face beside the groove; the window's displacement bound
 (``max_disp_final``) is that plus the part's retraction limit
 ``max(2 delta, 0.01)``, since the fill is added to the retraction.
+Each ``[[fit.thicken]]`` table becomes a ``reprofile`` zone with ``mode =
+"thicken"`` (``thicken_zones``): the part is made ``amount`` thicker on its
+outward side inside the window, ramping in over ``blend``; its bound is the
+amount (plus the retraction limit for the window), and the plan exits if the
+thickened region would intersect a declared neighbour or come closer to it
+than its ``min_clearance``.
 
 Zone coordinates (``center``, ``radius``, ``params.axis``, ``params.down_dir``)
 are in the assembled pose at original scale (poses are rigid, so they equal
@@ -58,6 +64,9 @@ REPROFILE_MAX_DISP = 0.35  # final mm: displacement limit inside eye and snap so
                            # gate); groove zones have their own bound (groove_zones)
 GROOVE_STEP = 0.02         # final mm: ray grid of a groove profile (fit_plan, fit_apply, verify_fit)
 GROOVE_KEYS = ("part", "center_orig", "along", "outward", "half_extents_orig", "depth")
+THICKEN_KEYS = ("part", "center_orig", "along", "outward", "half_extents_orig", "amount", "blend", "min_clearance",
+                "max_overhang_step")
+WINDOW_MODES = ("groove", "thicken")  # reprofile zones given by a window (meshops.groove_window), not a sphere
 
 
 def die(msg: str):
@@ -296,6 +305,37 @@ def _vec3(x, what: str) -> list[float]:
     return [float(e) for e in x]
 
 
+def _window_decl(d, what: str, keys: tuple, asm: dict):
+    """The window keys shared by ``[[fit.groove]]`` and ``[[fit.thicken]]``:
+    exits on a non-table, an unknown or missing key, a part without an
+    assembled pose or a bad vector. Returns (part, centre, along, outward,
+    half extents), the vectors as lists of floats."""
+    if not isinstance(d, dict):
+        die(f"{what}: expected a table")
+    extra = sorted(set(d) - set(keys))
+    if extra:
+        die(f"{what}: unknown key {extra[0]!r} (expected {', '.join(keys)})")
+    miss = [k for k in keys if k not in d]
+    if miss:
+        die(f"{what}: missing {', '.join(miss)}")
+    key = d["part"]
+    if key not in asm:
+        die(f"{what}: part {key!r} has no assembled pose")
+    c = _vec3(d["center_orig"], f"{what} center_orig")
+    al = _vec3(d["along"], f"{what} along")
+    ou = _vec3(d["outward"], f"{what} outward")
+    he = _vec3(d["half_extents_orig"], f"{what} half_extents_orig")
+    if min(he) <= 0:
+        die(f"{what}: half_extents_orig must be positive, got {he}")
+    return key, c, al, ou, he
+
+
+def _positive(x, what: str, name: str) -> float:
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x <= 0:
+        die(f"{what}: {name} must be a positive number (final mm), got {x!r}")
+    return float(x)
+
+
 def groove_zones(decls: list, asm: dict, s: float, part_scale: dict, deltas: dict) -> list[dict]:
     """Zones of the ``[[fit.groove]]`` declarations of fit.toml.
 
@@ -319,23 +359,7 @@ def groove_zones(decls: list, asm: dict, s: float, part_scale: dict, deltas: dic
     zones = []
     for i, d in enumerate(decls, 1):
         what = f"[[fit.groove]] #{i}"
-        if not isinstance(d, dict):
-            die(f"{what}: expected a table")
-        extra = sorted(set(d) - set(GROOVE_KEYS))
-        if extra:
-            die(f"{what}: unknown key {extra[0]!r} (expected {', '.join(GROOVE_KEYS)})")
-        miss = [k for k in GROOVE_KEYS if k not in d]
-        if miss:
-            die(f"{what}: missing {', '.join(miss)}")
-        key = d["part"]
-        if key not in asm:
-            die(f"{what}: part {key!r} has no assembled pose")
-        c = _vec3(d["center_orig"], f"{what} center_orig")
-        al = _vec3(d["along"], f"{what} along")
-        ou = _vec3(d["outward"], f"{what} outward")
-        he = _vec3(d["half_extents_orig"], f"{what} half_extents_orig")
-        if min(he) <= 0:
-            die(f"{what}: half_extents_orig must be positive, got {he}")
+        key, c, al, ou, he = _window_decl(d, what, GROOVE_KEYS, asm)
         dep = d["depth"]
         if isinstance(dep, bool) or not isinstance(dep, (int, float)) or not math.isfinite(dep) or dep <= 0:
             die(f"{what}: depth must be a positive number (final mm), got {dep!r}")
@@ -361,6 +385,83 @@ def groove_zones(decls: list, asm: dict, s: float, part_scale: dict, deltas: dic
                                  "fill_max_final": round(fill, 4), "n_vertices_moved": info["moved"],
                                  "columns": info["columns"], "fill_bound_final": round(bound, 5),
                                  "max_disp_final": round(bound + lim, 5)}})
+    return zones
+
+
+def thicken_zones(decls: list, asm: dict, s: float, part_scale: dict, deltas: dict) -> list[dict]:
+    """Zones of the ``[[fit.thicken]]`` declarations of fit.toml: a part made
+    thicker on its visible side inside a window.
+
+    Each declaration names a part with an assembled pose (``part``), a window
+    as ``[[fit.groove]]`` does (``center_orig``, ``along``, ``outward``,
+    ``half_extents_orig``, assembled pose, original scale; here ``along`` points
+    from the ramp into the full amount), the ``amount`` of thickening and the
+    ``blend`` (length of the ramp from the window's start), the
+    ``min_clearance`` to keep to each neighbouring part ({part key: final mm})
+    and ``max_overhang_step`` (largest outward step from layer to layer in
+    print pose, checked by verify-fit and the gate), all final mm.
+    ``meshops.thicken_fill`` is run on the part in the assembled pose; the
+    clearance of the window region (``meshops.window_clearance``) to each
+    declared neighbour, in the assembled pose at scaled-only geometry, is
+    measured before and after; where the thickening brings the region closer,
+    the result must not intersect the neighbour nor come closer than its
+    declared minimum (the clearance of the final geometry, retraction
+    included, is checked by ``fit_apply.thicken_clearance``). The zone is a ``reprofile`` zone with ``mode =
+    "thicken"``; its bound is the amount (``fill_bound_final``), and the
+    window's displacement bound ``max_disp_final`` adds the part's retraction
+    limit ``max(2 delta, 0.01)``. Exits naming the declaration on an unknown
+    or missing key, a bad value, a ``thicken_fill`` refusal, or a neighbour the
+    thickened region would intersect or come closer to than its declared
+    minimum clearance."""
+    zones = []
+    for i, d in enumerate(decls, 1):
+        what = f"[[fit.thicken]] #{i}"
+        key, c, al, ou, he = _window_decl(d, what, THICKEN_KEYS, asm)
+        amount = _positive(d["amount"], what, "amount")
+        blend = _positive(d["blend"], what, "blend")
+        step_max = _positive(d["max_overhang_step"], what, "max_overhang_step")
+        mc = d["min_clearance"]
+        if not isinstance(mc, dict):
+            die(f"{what}: min_clearance must be a table of part key = final mm, got {mc!r}")
+        for nb, x in mc.items():
+            if nb == key:
+                die(f"{what}: min_clearance names the part itself ({key})")
+            if nb not in asm:
+                die(f"{what}: min_clearance part {nb!r} has no assembled pose")
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0:
+                die(f"{what}: min_clearance for {nb} must be a number >= 0 (final mm), got {x!r}")
+        k = s * part_scale[key]
+        m = asm[key]
+        try:
+            _, ea, _, eo = MO.groove_frame(c, al, ou)
+            disp, info = MO.thicken_fill(m.vertices, m.faces, c, al, ou, he, amount / k, blend / k, GROOVE_STEP / k)
+        except ValueError as e:
+            die(f"{what} on part {key}: {e}")
+        others = {nb: (asm[nb].vertices, asm[nb].faces) for nb in mc}
+        moved = m.vertices + disp[:, None] * eo
+        before = MO.window_clearance(m.vertices, m.faces, c, al, ou, he, others, GROOVE_STEP / k) if others else {}
+        after = MO.window_clearance(moved, m.faces, c, al, ou, he, others, GROOVE_STEP / k) if others else {}
+        tol = 1e-9 * float(np.ptp(m.vertices, 0).max())
+        for nb, x in mc.items():
+            if after[nb] >= before[nb] - tol:
+                continue  # not brought closer by the thickening: fit_apply checks the final geometry
+            if after[nb] < 0:
+                die(f"{what} on part {key}: the thickened region intersects {nb} (signed distance "
+                    f"{after[nb] * k:.4f} mm, final)")
+            if after[nb] * k < x - 1e-9:
+                die(f"{what} on part {key}: neighbour {nb}: the thickened region would come {after[nb] * k:.4f} mm "
+                    f"from it (now {before[nb] * k:.4f}), below its declared minimum clearance {x:g} (final mm)")
+        lim = max(2 * round(float(deltas[key]), 5), 0.01)
+        zones.append({"part": key, "kind": "reprofile", "center": c,
+                      "params": {"joint": f"{key} thicken", "mode": "thicken", "along": ea.tolist(),
+                                 "outward": eo.tolist(), "half_extents_orig": he, "amount_final": amount,
+                                 "blend_final": blend, "min_clearance": {nb: float(x) for nb, x in mc.items()},
+                                 "max_overhang_step": step_max, "fill_max_final": round(info["fill_max"] * k, 4),
+                                 "n_vertices_moved": info["moved"], "front_rays": info["front_rays"],
+                                 "stretch_from_orig": round(info["stretch_from"], 4),
+                                 "clearance_before_final": {nb: round(x * k, 4) for nb, x in before.items()},
+                                 "clearance_predicted_final": {nb: round(x * k, 4) for nb, x in after.items()},
+                                 "fill_bound_final": amount, "max_disp_final": round(amount + lim, 5)}})
     return zones
 
 
@@ -607,6 +708,7 @@ def main(argv=None) -> int:
                                      "max_disp_final": REPROFILE_MAX_DISP}})
 
     zones += groove_zones(fit.get("groove", []), asm, s, part_scale, {k: v["delta"] for k, v in parts_out.items()})
+    zones += thicken_zones(fit.get("thicken", []), asm, s, part_scale, {k: v["delta"] for k, v in parts_out.items()})
 
     jrows = []
     for i, j in enumerate(joints):
@@ -665,6 +767,11 @@ def main(argv=None) -> int:
                   f"floor moves up to {p['fill_max_final']} mm (own bound {p['fill_bound_final']}; window "
                   f"{p['max_disp_final']} with the retraction), thinnest wall "
                   f"{p['thickness_min_scaled_final']} mm, {p['n_vertices_moved']} vertices")
+        if p.get("mode") == "thicken":
+            print(f"  thicken {z['part']}: {p['amount_final']} mm outward, blend {p['blend_final']} mm, "
+                  f"{p['n_vertices_moved']} vertices; clearance before -> predicted "
+                  + ", ".join(f"{nb} {p['clearance_before_final'][nb]} -> {p['clearance_predicted_final'][nb]} "
+                              f"(min {x})" for nb, x in p["min_clearance"].items()))
     print(f"wrote {out}", file=sys.stderr)
     return 0
 
