@@ -1587,13 +1587,22 @@ def gap_fill(vertices, faces, center, along, outward, half_extents, nb_vertices,
     push = np.flatnonzero(full[f].all(1))
     rounds = 0
     G = len(_BARY)
-    edges = unique_edges(fo)
-    base = edge_crossings(v, fo, edges)
+    # crossings on the faces near the window only: the result must not depend on far geometry (the ray-casting
+    # structure is built from the whole mesh it is given, and near-degenerate pairs depend on it)
+    grown = [float(x) + 2 * target for x in half_extents]
+    loc = groove_window(v, center, along, outward, grown)
+    lf = np.flatnonzero(loc[f].any(1))
+    lv = np.unique(f[lf])
+    remap = np.full(len(v), -1)
+    remap[lv] = np.arange(len(lv))
+    sub = (v[lv], remap[fo[lf]], lv)
+    edges = unique_edges(sub[1])
+    base = edge_crossings(sub[0], sub[1], edges)
     from scipy.spatial import cKDTree
     wv = np.unique(tri.reshape(-1, 3), axis=0)
     wv_tree = cKDTree(wv)
     disp, flipped = _gap_unflip(v, f, disp, movable, vn)
-    crossed = _gap_uncross(v, fo, edges, base, disp, movable, vn)
+    crossed = _gap_uncross(sub, edges, base, disp, movable, vn)
     for rounds in range(1, GAP_ROUNDS + 1):
         if not len(push):
             break
@@ -1644,13 +1653,13 @@ def gap_fill(vertices, faces, center, along, outward, half_extents, nb_vertices,
                     vec[vi] = u * step
         disp += vec
         disp, flipped = _gap_unflip(v, f, disp, movable, vn)
-        crossed = _gap_uncross(v, fo, edges, base, disp, movable, vn)
+        crossed = _gap_uncross(sub, edges, base, disp, movable, vn)
     gb = d[wall_like]
     return disp, {"moved": int((np.linalg.norm(disp, axis=1) > 0).sum()),
                   "disp_max": float(np.linalg.norm(disp, axis=1).max(initial=0.0)),
                   "gap_before": float(gb.min()) if len(gb) else None, "wall_faces": wall_faces,
                   "rounds": rounds, "flipped": flipped,    # faces still flipped, and
-                  "crossings": len(new_crossings(v, v + disp, fo, edges, base))}  # new crossings left
+                  "crossings": len(new_crossings(sub[0], sub[0] + disp[sub[2]], sub[1], edges, base))}  # left
 
 
 def _barycentric(p, t3) -> np.ndarray:
@@ -1667,18 +1676,21 @@ def _barycentric(p, t3) -> np.ndarray:
     return lam / lam.sum()
 
 
-def _gap_uncross(v, f, edges, base, disp, movable, vn) -> int:
+def _gap_uncross(sub, edges, base, disp, movable, vn) -> int:
     """New edge-triangle crossings of a gap displacement (a pushed wall vertex
     through the next face of a lip): the movable vertices of each crossing
     pair (the edge's two and the triangle's three) take the pair's mean
     displacement scaled to its largest, less any part along their outward
     normal ``vn`` (five vertices that share one displacement keep their
-    relative position). Changes ``disp`` in place; returns the number of
-    crossings found (0: none was left)."""
-    cr = new_crossings(v, v + disp, f, edges, base)
+    relative position). ``sub`` = (vertices, faces, their indices in the
+    mesh) of the faces near the window, ``edges`` / ``base`` its edges and
+    crossings before the displacement. Changes ``disp`` in place; returns the
+    number of crossings found (0: none was left)."""
+    sv, sf, idx = sub
+    cr = new_crossings(sv, sv + disp[idx], sf, edges, base)
     if not cr:
         return 0
-    groups = np.array([[*edges[ei], *f[ti]] for ei, ti in sorted(cr)])
+    groups = idx[np.array([[*edges[ei], *sf[ti]] for ei, ti in sorted(cr)])]
     dv = disp[groups]
     m = np.linalg.norm(dv, axis=2).max(1)
     mean = dv.mean(1)
