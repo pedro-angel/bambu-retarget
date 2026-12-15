@@ -58,6 +58,15 @@ assembled poses, and measures:
   the object's layer heights from the G-code (``meshops.overhang_steps``), and
   the same displacement figures as a groove (``groove_displacement``, with the
   part's other zones in the reference).
+* gap zones (``reprofile`` zones with ``mode = "gap"``, ``gap_measure``): the
+  gap of the part's wall to its neighbour's wall in the window, where the whole
+  deficit applies (``meshops.gap_stats``: exact minimum over the faces near the
+  neighbour, 5th percentile, median and largest over samples of the wall),
+  the ligament behind the wall, both on the scaled sources (before) and the
+  output meshes (after); the largest step from layer to layer of the wall in
+  print pose at the object's largest layer height in the G-code
+  (``meshops.face_overhang``); and the same displacement figures as a groove
+  (``groove_displacement``, with the part's other zones in the reference).
 
 Writes ``build/<name>/verify_fit.json``; exits 1 if the gate's evaluation of
 these rows is NO-GO (the G-code side is decided by verify_gcode.py / gate.py).
@@ -424,7 +433,7 @@ def thin_samples(verts: np.ndarray, faces: np.ndarray, to_plate: np.ndarray, thi
 
 
 def groove_displacement(zone: dict, verts, faces, out_verts, delta: float, k: float, policy: dict,
-                        other_zones_raw: list, pose) -> dict:
+                        other_zones_raw: list, pose, gap_nb=None) -> dict:
     """How far the output vertices of a part with a groove or thicken zone are
     from where the retraction alone (``fit_apply.apply_part`` with the part's
     other zones, ``other_zones_raw``, already in raw coordinates) puts them, in final mm
@@ -433,8 +442,10 @@ def groove_displacement(zone: dict, verts, faces, out_verts, delta: float, k: fl
     (``back_disp_max``) and in the window (``fill_disp_max``, the fill, held to
     the groove's own bound), and the vertex counts outside and behind. ``verts``
     / ``out_verts`` are the part's raw source and output vertices; ``pose`` is
-    its assembled pose, in which the zone is given."""
-    ref, _ = FAp.apply_part(verts, faces, delta, k, policy, other_zones_raw)
+    its assembled pose, in which the zone is given; ``gap_nb`` = the
+    neighbour meshes of the other zones' gap zones (``fit_apply.apply_part``)."""
+    ref, _ = FAp.apply_part(verts, faces, delta, k, policy, other_zones_raw, gap_nb) if gap_nb else \
+        FAp.apply_part(verts, faces, delta, k, policy, other_zones_raw)
     (zr,) = FAp.zones_raw([zone], pose)
     he = zone["params"]["half_extents_orig"]
     win = MO.groove_window(verts, zr["center"], zr["along"], zr["outward"], he)
@@ -502,6 +513,32 @@ def thicken_measure(zone: dict, s: float, src_v, src_f, out_v, out_f, nb_src: di
             "clearance": {k: r(x) for k, x in MO.window_clearance(out_v, out_f, *win, nb_out,
                                                                    GROOVE_STEP).items()} if nb_out else {},
             "min_clearance": dict(p["min_clearance"]), "max_overhang_step": p["max_overhang_step"]}
+
+
+def gap_measure(zone: dict, s: float, src_v, src_f, out_v, out_f, nb_src, nb_out) -> dict:
+    """Gap of a gap zone's wall to its neighbour (``meshops.gap_stats``) on the
+    scaled source meshes (before) and the output meshes (after), all in the
+    assembled pose at final scale (``nb_src`` / ``nb_out`` = the neighbour's
+    (vertices, faces)); the zone is in the assembled pose at original scale,
+    ``s`` = final / original. Also returns the measured faces of each (keys
+    ``faces_before`` / ``faces``, not for the report)."""
+    p = zone["params"]
+    win = (np.asarray(zone["center"], float) * s, p["along"], p["outward"],
+           [float(x) * s for x in p["half_extents_orig"]])
+    args = (float(p["target_final"]), float(p["blend_final"]), GROOVE_STEP)
+    try:
+        b = MO.gap_stats(src_v, src_f, *win, *nb_src, *args)
+        a = MO.gap_stats(out_v, out_f, *win, *nb_out, *args)
+    except ValueError as e:
+        die(f"gap zone {p['joint']}: {e}")
+    r = lambda x: None if x is None else round(float(x), 5)  # noqa: E731
+    return {"part": zone["part"], "joint": p["joint"], "neighbour": p["neighbour"], "target": p["target_final"],
+            "gap_min_before": r(b["gap_min"]), "gap_p5_before": r(b["gap_p5"]),
+            "gap_median_before": r(b["gap_median"]), "gap_min": r(a["gap_min"]), "gap_p5": r(a["gap_p5"]),
+            "gap_median": r(a["gap_median"]), "gap_max": r(a["gap_max"]), "near_faces": a["near_faces"],
+            "wall_faces": a["wall_faces"], "ligament_before": r(b["ligament"]), "ligament": r(a["ligament"]),
+            "min_ligament": p["min_ligament"], "max_overhang_step": p["max_overhang_step"],
+            "faces_before": b["faces"], "faces": a["faces"]}
 
 
 def zone_in_print(zone: dict, pose, print_tf, k: float):
@@ -756,6 +793,17 @@ def main(argv=None) -> int:
                 m[f] = fa[f]
         mesh[k] = m
 
+    def gap_nb(k, zones):  # neighbour outputs of the part's gap zones among ``zones``, in its raw frame
+        out = {}
+        for x in zones:
+            if x["params"].get("mode") == "gap":
+                nb = x["params"]["neighbour"]
+                if nb not in rt or nb not in poses:
+                    die(f"gap zone {x['params']['joint']}: neighbour {nb} has no mesh or no pose")
+                M = np.linalg.inv(np.array(poses[k], float)) @ np.array(poses[nb], float)
+                out[x["params"]["joint"]] = (I.apply(M, rt[nb].verts), rt[nb].faces)
+        return out or None
+
     # ---- re-profiled grooves: depth and thinnest wall, and nothing moved outside the groove
     grooves = []
     for z in plan["zones"]:
@@ -766,7 +814,8 @@ def main(argv=None) -> int:
         g = groove_measure(z, s, I.apply(M, src[k].verts), src[k].faces, I.apply(M, rt[k].verts), rt[k].faces)
         others = [x for x in plan["zones"] if x["part"] == k and x is not z]
         g.update(name=nm(k), **groove_displacement(z, src[k].verts, src[k].faces, rt[k].verts, plan["parts"][k]["delta"],
-                                                   part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k]))
+                                                   part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k],
+                                                   gap_nb(k, others)))
         g["fill_bound"] = z["params"].get("fill_bound_final")
         grooves.append(g)
         print(f"  groove {k}: depth {g['depth_before']} -> {g['depth']} (target {g['depth_target']}, columns "
@@ -829,12 +878,15 @@ def main(argv=None) -> int:
         nb_src = {nb: (I.apply(S @ np.array(poses[nb]), src[nb].verts), src[nb].faces) for nb in nbs}
         nb_out = {nb: (asm[nb].vertices, asm[nb].faces) for nb in nbs}
         others = [x for x in plan["zones"] if x["part"] == k and x is not z]
-        ref, _ = FAp.apply_part(src[k].verts, src[k].faces, plan["parts"][k]["delta"], part_k[k], plan["policy"],
-                                FAp.zones_raw(others, poses[k]))
+        gnb = gap_nb(k, others)
+        ref_args = (src[k].verts, src[k].faces, plan["parts"][k]["delta"], part_k[k], plan["policy"],
+                    FAp.zones_raw(others, poses[k]))
+        ref, _ = FAp.apply_part(*ref_args, gnb) if gnb else FAp.apply_part(*ref_args)
         g = thicken_measure(z, s, I.apply(M, src[k].verts), src[k].faces, I.apply(M, rt[k].verts), rt[k].faces,
                             nb_src, nb_out, ref_v=I.apply(M, ref))
         g.update(name=nm(k), **groove_displacement(z, src[k].verts, src[k].faces, rt[k].verts, plan["parts"][k]["delta"],
-                                                   part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k]))
+                                                   part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k],
+                                                   gnb))
         g["fill_bound"] = z["params"].get("fill_bound_final")
         tops = list(ext.get(labels.get(sl[k].object_id), {}))
         if not tops:
@@ -854,10 +906,41 @@ def main(argv=None) -> int:
               f"moved outside {g['outside_disp_max']} (behind {g['back_disp_max']}), fill {g['fill_disp_max']} "
               f"(bound {g['fill_bound']})", file=sys.stderr)
 
+    # ---- gap zones: gap to the neighbour, ligament, layer steps in print pose, nothing moved outside
+    gapped = []
+    for z in plan["zones"]:
+        if z["params"].get("mode") != "gap":
+            continue
+        k, nb = z["part"], z["params"]["neighbour"]
+        if nb not in rt or nb not in poses:
+            die(f"gap zone {z['params']['joint']}: neighbour {nb} has no mesh or no pose")
+        M, Mn = S @ np.array(poses[k]), S @ np.array(poses[nb])
+        g = gap_measure(z, s, I.apply(M, src[k].verts), src[k].faces, I.apply(M, rt[k].verts), rt[k].faces,
+                        (I.apply(Mn, src[nb].verts), src[nb].faces), (I.apply(Mn, rt[nb].verts), rt[nb].faces))
+        others = [x for x in plan["zones"] if x["part"] == k and x is not z]
+        g.update(name=nm(k), **groove_displacement(z, src[k].verts, src[k].faces, rt[k].verts, plan["parts"][k]["delta"],
+                                                   part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k],
+                                                   gap_nb(k, others)))
+        g["fill_bound"] = z["params"].get("fill_bound_final")
+        tops = sorted(ext.get(labels.get(sl[k].object_id), {}))
+        if not tops:
+            die(f"gap zone {z['params']['joint']}: no layers of part {k} in {paths['gcode']}")
+        layer = float(np.diff(tops).max()) if len(tops) > 1 else float(tops[0])  # first layer (on the bed) excluded
+        g.update(overhang_step_before=round(MO.face_overhang(I.apply(rt[k].print_tf, src[k].verts), src[k].faces,
+                                                             g.pop("faces_before"), layer), 4),
+                 overhang_step=round(MO.face_overhang(I.apply(rt[k].print_tf, rt[k].verts), rt[k].faces,
+                                                      g.pop("faces"), layer), 4), layer=round(layer, 4))
+        gapped.append(g)
+        print(f"  gap {k} from {nb}: min {g['gap_min_before']} -> {g['gap_min']} (target {g['target']}), p5 "
+              f"{g['gap_p5_before']} -> {g['gap_p5']}, median {g['gap_median_before']} -> {g['gap_median']}, ligament "
+              f"{g['ligament_before']} -> {g['ligament']} (min {g['min_ligament']}), layer step {g['overhang_step_before']} "
+              f"-> {g['overhang_step']} (max {g['max_overhang_step']}), moved outside {g['outside_disp_max']}, "
+              f"displacement {g['fill_disp_max']} (bound {g['fill_bound']})", file=sys.stderr)
+
     vf = {"name": name, "scale": {"written": s, "plan": plan["scale"], "items": item_scales},
           "joints": jrows, "eyes": eyes, "snaps": snaps, "height": height, "mesh": mesh,
           "reseat": reseat, "thin": thin, **({"grooves": grooves} if grooves else {}),
-          **({"thickened": thickened} if thickened else {}),
+          **({"thickened": thickened} if thickened else {}), **({"gaps": gapped} if gapped else {}),
           "conventions": {"lengths": "final mm", "source": str(paths["rt"]), "thin_plate_coords": str(paths["sliced"]),
                           "gcode": str(paths["gcode"])}}
     rows = G.evaluate_fit(vf, plan)

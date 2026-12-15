@@ -1439,6 +1439,434 @@ def window_clearance(vertices, faces, center, along, outward, half_extents, othe
     return out
 
 
+GAP_WALL_COS = float(np.cos(np.radians(45.0)))  # gap_fill: a neighbour face, or a direction to it, is wall-like when
+#                                                its angle to the window's along axis is above 45 deg
+GAP_ROUNDS = 20                                 # gap_fill: passes that push faces still short of the target
+GAP_MIN_COS = 0.2                               # gap_fill: a push turned off the line from the wall by more than
+#                                                this cosine is lengthened at most 5 times
+GAP_AIM = 1e-4                                  # gap_fill aims 0.01 % past the target, so the exact gap ends >= it
+GAP_REACH = 0.5                                 # gap wall faces: centroid within target + this of the neighbour
+
+
+def _closest_on_faces(points, tri, reach: float):
+    """Closest point of the triangles ``tri`` (m x 3 x 3) to each point, among
+    triangles that can be within ``reach``: (distance, closest point, face
+    index); distance ``inf`` (face -1) where none is within reach."""
+    from scipy.spatial import cKDTree
+
+    p = np.asarray(points, float)
+    cen = tri.mean(1)
+    rad = np.linalg.norm(tri - cen[:, None, :], axis=2).max(1)
+    best = np.full(len(p), np.inf)
+    q = np.zeros_like(p)
+    fi = np.full(len(p), -1)
+    pis, fjs = [], []
+    cls = np.floor(np.log2(np.maximum(rad, 1e-300))).astype(int)   # size classes: a large triangle does not
+    tp = cKDTree(p)                                                 # widen the search of the small ones
+    for k in np.unique(cls):
+        fc = np.flatnonzero(cls == k)
+        lists = cKDTree(cen[fc]).query_ball_tree(tp, reach + float(rad[fc].max()))
+        cnt = np.fromiter((len(x) for x in lists), int, count=len(fc))
+        if cnt.sum():
+            fjs.append(np.repeat(fc, cnt))
+            pis.append(np.fromiter((i for x in lists for i in x), int, count=int(cnt.sum())))
+    if not pis:
+        return best, q, fi
+    pi, fj = np.concatenate(pis), np.concatenate(fjs)
+    keep = np.linalg.norm(p[pi] - cen[fj], axis=1) <= reach + rad[fj]
+    pi, fj = pi[keep], fj[keep]
+    if not len(pi):
+        return best, q, fi
+    c = closest_on_triangles(p[pi], tri[fj, 0], tri[fj, 1], tri[fj, 2])
+    d = np.linalg.norm(p[pi] - c, axis=1)
+    order = np.lexsort((d, pi))
+    first = order[np.r_[True, pi[order][1:] != pi[order][:-1]]]
+    ok = d[first] <= reach
+    best[pi[first][ok]] = d[first][ok]
+    q[pi[first][ok]] = c[first][ok]
+    fi[pi[first][ok]] = fj[first][ok]
+    return best, q, fi
+
+
+def _gap_wall(nb_vertices, nb_faces, center, along, outward, half_extents, reach: float):
+    """The neighbour's wall in a gap window: its triangles (outward by signed
+    volume) with a vertex in the window grown by ``reach`` and a normal at more
+    than 45 deg from the along axis. Returns (triangles, normals)."""
+    ov, of = np.asarray(nb_vertices, float), np.asarray(nb_faces)
+    vol = np.einsum("ij,ij->i", ov[of[:, 0]], np.cross(ov[of[:, 1]], ov[of[:, 2]])).sum()
+    of = of if vol >= 0 else of[:, ::-1]
+    _, ea, _, _ = groove_frame(center, along, outward)
+    grown = [float(x) + reach for x in half_extents]
+    inwin = groove_window(ov, center, along, outward, grown)
+    n, _ = face_normals(ov, of)
+    keep = inwin[of].any(1) & (np.abs(n @ ea) < GAP_WALL_COS)
+    return ov[of[keep]], n[keep]
+
+
+def gap_fill(vertices, faces, center, along, outward, half_extents, nb_vertices, nb_faces, target: float,
+             blend: float):
+    """Displacement (n x 3) that keeps the part's surface in a window at least
+    ``target`` from a neighbouring part's wall, removing material.
+
+    Window: ``groove_window`` (``outward`` only orients the box). The
+    neighbour's wall: ``_gap_wall``. Each vertex of the part in the window
+    whose closest point on that wall is nearer than ``target``, in a direction
+    at more than 45 deg from the along axis, moves away from it along that
+    direction (perpendicular to the neighbour's face, so the wall follows the
+    neighbour's taper and its rounded corners) by what it lacks (to
+    ``target`` x (1 + ``GAP_AIM``)), times a fade
+    ``smoothstep(distance to the window's nearer end along / blend)``. Then,
+    in up to ``GAP_ROUNDS`` passes, the faces whose three vertices take the
+    whole deficit and whose distance to the wall (on a barycentric grid of 91
+    points) is still short of the target (a facet chord before a convex
+    corner) move their nearest point out by the shortfall, along the line from
+    the wall, spread over their vertices by barycentric weight (where the
+    grid misses the exact nearest point, it is taken from the wall's vertices
+    projected on the face, or the whole face moves; a vertex's
+    push loses any part along its outward normal and is lengthened to keep
+    its part along that line). The movable
+    vertices of a face the
+    displacement flips take the face's mean displacement scaled to its
+    largest, without a part along their outward normal (``_gap_unflip``),
+    and so do those of each new edge-triangle crossing (``_gap_uncross``: a
+    pushed wall vertex through the next face of a lip), after the first pass
+    and after each round; the rounds go on while a face is short or a
+    crossing was found. Units of the meshes. Returns (disp,
+    info: moved, disp_max, gap_before (smallest vertex distance in the window,
+    wall-like), wall_faces (faces of the part that look at the neighbour,
+    normal within 45 deg of the direction to it, with three wall-like vertices
+    nearer than ``target`` + ``GAP_REACH``),
+    rounds). ValueError on target <= 0, blend not in (0, half the window's
+    length], no wall of the neighbour in the window, or a vertex of the part
+    inside the neighbour."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    L = float(half_extents[0])
+    if not target > 0:
+        raise ValueError(f"target must be positive, got {target}")
+    if not 0 < blend <= L:
+        raise ValueError(f"blend must be in (0, {L:g}] (half the window's length), got {blend}")
+    c, ea, _, _ = groove_frame(center, along, outward)
+    tri, tn = _gap_wall(nb_vertices, nb_faces, center, along, outward, half_extents, target)
+    if not len(tri):
+        raise ValueError("no wall of the neighbour in the window")
+    win = groove_window(v, center, along, outward, half_extents)
+    idx = np.flatnonzero(win)
+    reach = target + L
+    d, q, fi = _closest_on_faces(v[idx], tri, reach)
+    found = np.isfinite(d)
+    w = np.zeros((len(idx), 3))
+    w[found] = (v[idx][found] - q[found]) / np.maximum(d[found], 1e-300)[:, None]
+    side = np.einsum("ij,ij->i", v[idx][found] - q[found], tn[fi[found]])
+    if (side < -1e-9 * (1.0 + reach)).any():
+        raise ValueError("a vertex of the part lies inside the neighbour")
+    wall_like = found & (np.abs(w @ ea) < GAP_WALL_COS)
+    a = (v[idx] - c) @ ea
+    t = np.clip((L - np.abs(a)) / blend, 0.0, 1.0)
+    fade = t * t * (3 - 2 * t)
+    aim = target * (1.0 + GAP_AIM)
+    sel = wall_like & (d < target)
+    need = np.zeros(len(idx))
+    need[sel] = (aim - d[sel]) * fade[sel]
+    disp = np.zeros_like(v)
+    disp[idx] = need[:, None] * w
+    wl = np.zeros(len(v), bool)
+    wl[idx[wall_like & (d < target + GAP_REACH)]] = True
+    full = np.zeros(len(v), bool)
+    full[idx[wall_like & (d < target + GAP_REACH) & (fade >= 1.0)]] = True
+    movable = np.zeros(len(v), bool)
+    movable[idx[fade > 0]] = True
+    wdir = np.zeros_like(v)
+    wdir[idx] = w
+    vol = np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]])).sum()
+    fo = f if vol >= 0 else f[:, ::-1]
+    fn, _ = face_normals(v, fo)
+    vn = vertex_normals(v, fo)
+    looks = np.einsum("ij,ij->i", fn, wdir[f].mean(1)) < -GAP_WALL_COS   # the face looks at the neighbour
+    wall_faces = np.flatnonzero(wl[f].all(1) & looks)
+    push = np.flatnonzero(full[f].all(1))
+    rounds = 0
+    G = len(_BARY)
+    edges = unique_edges(fo)
+    base = edge_crossings(v, fo, edges)
+    from scipy.spatial import cKDTree
+    wv = np.unique(tri.reshape(-1, 3), axis=0)
+    wv_tree = cKDTree(wv)
+    disp, flipped = _gap_unflip(v, f, disp, movable, vn)
+    crossed = _gap_uncross(v, fo, edges, base, disp, movable, vn)
+    for rounds in range(1, GAP_ROUNDS + 1):
+        if not len(push):
+            break
+        T = (v + disp)[f[push]]
+        pts = np.einsum("gk,pkj->pgj", _BARY, T).reshape(-1, 3)
+        dg, qg, _ = _closest_on_faces(pts, tri, target)
+        dg = dg.reshape(len(push), G)
+        j = np.argmin(dg, axis=1)
+        fg = dg[np.arange(len(push)), j]
+        fd = np.minimum(_faces_to_wall(T, tri, target), fg)
+        short = np.flatnonzero(fd < target)
+        if not len(short) and not crossed:
+            break
+        # each short face's point nearest the wall moves out by the shortfall, along the line from the wall:
+        # vertex i by shortfall x lambda_i / sum(lambda^2); a vertex of several faces takes the largest
+        lam = _BARY[j[short]]
+        k = short * G + j[short]
+        gd = np.linalg.norm(pts[k] - qg[k], axis=1)
+        dirn = (pts[k] - qg[k]) / np.maximum(gd, 1e-300)[:, None]
+        # where the grid misses the exact nearest point (a face over an edge or a corner of the wall), the nearest
+        # point is taken from the wall's vertices projected on the face (the whole face moves where that fails too)
+        for r in np.flatnonzero(fg[short] > fd[short] * (1 + 1e-9)):
+            t3 = T[short[r]]
+            near = wv_tree.query_ball_point(t3.mean(0), float(np.linalg.norm(t3 - t3.mean(0), axis=1).max()) + target)
+            if near:
+                pw = wv[near]
+                c = closest_on_triangles(pw, *(np.repeat(t3[i][None], len(pw), 0) for i in range(3)))
+                dd = np.linalg.norm(pw - c, axis=1)
+                i = int(np.argmin(dd))
+                if dd[i] < fg[short[r]] and dd[i] > 0:
+                    lam[r] = _barycentric(c[i], t3)
+                    dirn[r] = (c[i] - pw[i]) / dd[i]
+                    continue
+            lam[r] = 1.0 / 3.0
+        mag = (aim - fd[short])[:, None] * lam / np.einsum("ij,ij->i", lam, lam)[:, None]
+        best = np.zeros(len(v))
+        vec = np.zeros_like(v)
+        for r, fi_ in enumerate(push[short]):
+            for c in range(3):
+                vi = f[fi_, c]
+                # along the line from the wall, less any part along the vertex's outward normal (no material
+                # added), lengthened so that its part along that line is the shortfall
+                u = dirn[r] - max(float(dirn[r] @ vn[vi]), 0.0) * vn[vi]
+                u /= max(float(np.linalg.norm(u)), 1e-300)
+                step = mag[r, c] / max(float(u @ dirn[r]), GAP_MIN_COS)
+                if step > best[vi]:
+                    best[vi] = step
+                    vec[vi] = u * step
+        disp += vec
+        disp, flipped = _gap_unflip(v, f, disp, movable, vn)
+        crossed = _gap_uncross(v, fo, edges, base, disp, movable, vn)
+    gb = d[wall_like]
+    return disp, {"moved": int((np.linalg.norm(disp, axis=1) > 0).sum()),
+                  "disp_max": float(np.linalg.norm(disp, axis=1).max(initial=0.0)),
+                  "gap_before": float(gb.min()) if len(gb) else None, "wall_faces": wall_faces,
+                  "rounds": rounds, "flipped": flipped,    # faces still flipped, and
+                  "crossings": len(new_crossings(v, v + disp, fo, edges, base))}  # new crossings left
+
+
+def _barycentric(p, t3) -> np.ndarray:
+    """Barycentric coordinates of a point of the triangle ``t3`` (3 x 3)."""
+    e0, e1, e2 = t3[1] - t3[0], t3[2] - t3[0], p - t3[0]
+    d00, d01, d11 = e0 @ e0, e0 @ e1, e1 @ e1
+    d20, d21 = e2 @ e0, e2 @ e1
+    den = d00 * d11 - d01 * d01
+    if den <= 0:
+        return np.full(3, 1.0 / 3.0)
+    b1 = (d11 * d20 - d01 * d21) / den
+    b2 = (d00 * d21 - d01 * d20) / den
+    lam = np.clip(np.array([1.0 - b1 - b2, b1, b2]), 0.0, 1.0)
+    return lam / lam.sum()
+
+
+def _gap_uncross(v, f, edges, base, disp, movable, vn) -> int:
+    """New edge-triangle crossings of a gap displacement (a pushed wall vertex
+    through the next face of a lip): the movable vertices of each crossing
+    pair (the edge's two and the triangle's three) take the pair's mean
+    displacement scaled to its largest, less any part along their outward
+    normal ``vn`` (five vertices that share one displacement keep their
+    relative position). Changes ``disp`` in place; returns the number of
+    crossings found (0: none was left)."""
+    cr = new_crossings(v, v + disp, f, edges, base)
+    if not cr:
+        return 0
+    groups = np.array([[*edges[ei], *f[ti]] for ei, ti in sorted(cr)])
+    dv = disp[groups]
+    m = np.linalg.norm(dv, axis=2).max(1)
+    mean = dv.mean(1)
+    mn = np.linalg.norm(mean, axis=1)
+    vec = np.where(mn[:, None] > 0, mean * (m / np.maximum(mn, 1e-300))[:, None], 0.0)
+    best = np.linalg.norm(disp, axis=1)
+    for g, mm, vv in zip(groups, m, vec):
+        for a in g:
+            if movable[a] and mm > best[a]:
+                best[a] = mm
+                disp[a] = vv
+    out = np.einsum("ij,ij->i", disp, vn)
+    disp -= np.maximum(out, 0.0)[:, None] * vn
+    return len(cr)
+
+
+def _gap_unflip(v, f, disp, movable, vn, rounds: int = 60):
+    """Flips a gap displacement makes, removed without giving back gap: the
+    movable vertices of each flipped face take the face's mean displacement
+    scaled to its largest (a face whose vertices share one displacement cannot
+    flip), less any part along the vertex's outward normal ``vn`` (the wall
+    only loses material). Returns (displacement, faces still flipped)."""
+    disp = disp.copy()
+    for _ in range(rounds):
+        bad = flipped_faces(v, v + disp, f)
+        if not bad.any():
+            return disp, 0
+        fb = f[bad]
+        dv = disp[fb]
+        m = np.linalg.norm(dv, axis=2).max(1)
+        mean = dv.mean(1)
+        mn = np.linalg.norm(mean, axis=1)
+        vec = np.where(mn[:, None] > 0, mean * (m / np.maximum(mn, 1e-300))[:, None], 0.0)
+        best = np.full(len(v), -1.0)
+        new = disp.copy()
+        for c in range(3):
+            vi = fb[:, c]
+            order = np.argsort(m)
+            vi, mm, vv = vi[order], m[order], vec[order]
+            keep = movable[vi]
+            for a_, b_, c_ in zip(vi[keep], mm[keep], vv[keep]):
+                if b_ > best[a_]:
+                    best[a_] = b_
+                    new[a_] = c_
+        out = np.einsum("ij,ij->i", new, vn)
+        new -= np.maximum(out, 0.0)[:, None] * vn
+        if np.array_equal(new, disp):
+            break
+        disp = new
+    return disp, int(flipped_faces(v, v + disp, f).sum())
+
+
+_BARY = np.array([(i, j, 12 - i - j) for i in range(13) for j in range(13 - i)], float) / 12.0
+
+
+def _faces_to_wall(T, tri, reach: float) -> np.ndarray:
+    """Exact distance of each triangle of ``T`` (p x 3 x 3) to the nearest of
+    ``tri`` that can be within ``reach``; ``inf`` where none."""
+    from scipy.spatial import cKDTree
+
+    cb = tri.mean(1)
+    rb = np.linalg.norm(tri - cb[:, None, :], axis=2).max(1)
+    ca = T.mean(1)
+    ra = np.linalg.norm(T - ca[:, None, :], axis=2).max(1)
+    out = np.full(len(T), np.inf)
+    ta = cKDTree(ca)
+    cls = np.floor(np.log2(np.maximum(rb, 1e-300))).astype(int)
+    for k in np.unique(cls):
+        fc = np.flatnonzero(cls == k)
+        lists = cKDTree(cb[fc]).query_ball_tree(ta, reach + float(ra.max(initial=0.0)) + float(rb[fc].max()))
+        cnt = np.fromiter((len(x) for x in lists), int, count=len(fc))
+        if not cnt.sum():
+            continue
+        jb = np.repeat(fc, cnt)
+        ia = np.fromiter((i for x in lists for i in x), int, count=int(cnt.sum()))
+        keep = np.linalg.norm(ca[ia] - cb[jb], axis=1) <= reach + ra[ia] + rb[jb]
+        ia, jb = ia[keep], jb[keep]
+        for s0 in range(0, len(ia), 200_000):
+            np.minimum.at(out, ia[s0:s0 + 200_000], triangle_distances(T[ia[s0:s0 + 200_000]], tri[jb[s0:s0 + 200_000]]))
+    return out
+
+
+def gap_ligament(vertices, faces, wall_faces, nb_vertices, nb_faces, along, return_all: bool = False):
+    """Thinnest material behind a gap wall, across the window's along axis:
+    from the centroid of each face in ``wall_faces``, a ray away from the
+    neighbour (the direction from its closest point on the neighbour, made
+    perpendicular to ``along``) to the part's next surface, counted where it
+    ends on a side face it leaves the part through (normal more than 45 deg
+    from ``along`` and along the ray: the part's edge; a ray that leaves
+    through a top or bottom face measures the height of a rim, not the
+    ligament, and one whose first hit enters the part started off into the
+    air, tangent to a rounded edge); the smallest length (with ``return_all``:
+    also the centroids and lengths, ``inf`` where not counted). Units of the
+    mesh; ``inf`` when no ray counts."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    wf = np.asarray(wall_faces, int)
+    if not len(wf):
+        return float("inf")
+    ov, of = np.asarray(nb_vertices, float), np.asarray(nb_faces)
+    cen = v[f[wf]].mean(1)
+    d, q, _ = _closest_on_faces(cen, ov[of], float(np.ptp(np.vstack([v, ov]), 0).max()))
+    ea = np.asarray(along, float) / np.linalg.norm(along)
+    dirs = cen - q
+    dirs -= np.outer(dirs @ ea, ea)
+    n = np.linalg.norm(dirs, axis=1)
+    ok = np.isfinite(d) & (n > 1e-12)
+    dirs = dirs[ok] / n[ok][:, None]
+    eps = 1e-7 * (1.0 + float(np.ptp(v, 0).max()))
+    o = cen[ok] + dirs * eps
+    vol = np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]])).sum()
+    loc, ri, ti = _ray_mesh(v, f).ray.intersects_location(o, dirs, multiple_hits=False)
+    hn, _ = face_normals(v, f[ti] if vol >= 0 else f[ti][:, ::-1])
+    side = np.abs(hn @ ea) < GAP_WALL_COS      # a ray that leaves through a top or bottom face measures a rim
+    side &= np.einsum("ij,ij->i", hn, dirs[ri]) > 0   # and one that enters the part ran through air first
+    length = np.full(len(o), np.inf)
+    length[ri[side]] = np.linalg.norm(loc[side] - o[ri[side]], axis=1) + eps
+    lmin = float(length.min(initial=np.inf))
+    return (lmin, cen[ok], length) if return_all else lmin
+
+
+def gap_stats(vertices, faces, center, along, outward, half_extents, nb_vertices, nb_faces, target: float,
+              blend: float, spacing: float) -> dict:
+    """The gap a part's wall keeps from a neighbour's wall in a window (as
+    ``gap_fill`` defines them), where ``gap_fill`` takes the whole deficit:
+    the faces of the part in the window shortened by ``blend`` at both ends
+    along its axis whose centroid is within ``target`` + ``GAP_REACH`` of the
+    neighbour's wall in a direction more than 45 deg from the along axis
+    (``near_faces``), and among them the wall faces, which look at the
+    neighbour (normal within 45 deg of the direction to it). ``gap_min``: the
+    exact smallest distance of a near face to the neighbour's wall (so a tight
+    spot on a mouth or a chamfer counts); the 5th percentile, median and
+    largest over samples every ``spacing`` of the wall faces; the ligament
+    (``gap_ligament``) of the wall faces. Units of the meshes. ValueError without a
+    neighbour wall or wall faces."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    _, ea, _, _ = groove_frame(center, along, outward)
+    tri, _ = _gap_wall(nb_vertices, nb_faces, center, along, outward, half_extents, target)
+    if not len(tri):
+        raise ValueError("no wall of the neighbour in the window")
+    vol = np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]])).sum()
+    fo = f if vol >= 0 else f[:, ::-1]
+    core = [float(half_extents[0]) - blend] + [float(x) for x in half_extents[1:]]
+    if not core[0] > 0:
+        raise ValueError(f"blend {blend:g} leaves no core in a window of half-length {half_extents[0]:g}")
+    win = groove_window(v, center, along, outward, core)
+    cand = np.flatnonzero(win[f].all(1))
+    cen = v[f[cand]].mean(1)
+    d, q, _ = _closest_on_faces(cen, tri, target + GAP_REACH)
+    ok = np.isfinite(d) & (d > 0)
+    w = np.zeros_like(cen)
+    w[ok] = (cen[ok] - q[ok]) / d[ok][:, None]
+    fn, _ = face_normals(v, fo[cand])
+    near = ok & (np.abs(w @ ea) < GAP_WALL_COS)
+    looks = near & (np.einsum("ij,ij->i", fn, w) < -GAP_WALL_COS)
+    nf_, wf = cand[near], cand[looks]
+    if not len(wf):
+        raise ValueError("no wall of the part near the neighbour in the window")
+    exact = _faces_to_wall(v[f[nf_]], tri, target + GAP_REACH)
+    ds, _, _ = _closest_on_faces(_sample_faces(v, f[wf], spacing), tri, target + GAP_REACH)
+    ds = ds[np.isfinite(ds)]
+    return {"gap_min": float(exact.min()), "gap_p5": float(np.percentile(ds, 5)), "gap_median": float(np.median(ds)),
+            "gap_max": float(ds.max()), "near_faces": int(len(nf_)), "wall_faces": int(len(wf)),
+            "ligament": gap_ligament(v, f, wf, nb_vertices, nb_faces, along), "faces": wf}
+
+
+def face_overhang(vertices, faces, face_idx, layer: float, up=(0.0, 0.0, 1.0)) -> float:
+    """Largest outward step from layer to layer of the given faces in print
+    pose: for a face looking down (outward normal n, n . up < 0), a layer of
+    height ``layer`` stands out over the one below by layer x tan(angle from
+    vertical) = layer x |n.up| / sqrt(1 - (n.up)^2); 0 for faces looking up.
+    The mesh is oriented outward by its signed volume. Units of the mesh."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    vol = np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]])).sum()
+    fo = (f if vol >= 0 else f[:, ::-1])[np.asarray(face_idx, int)]
+    if not len(fo):
+        return 0.0
+    n, _ = face_normals(v, fo)
+    c = n @ (np.asarray(up, float) / np.linalg.norm(up))
+    down = c < -1e-12
+    if not down.any():
+        return 0.0
+    cd = np.clip(-c[down], 0, 1 - 1e-12)
+    return float((layer * cd / np.sqrt(1 - cd * cd)).max())
+
+
 OVERHANG_REACH = 0.5  # mesh units searched across for the layer below (overhang_steps); a step is at most this
 
 
