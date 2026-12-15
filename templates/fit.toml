@@ -26,6 +26,6 @@
 #                                        # beyond the part, its inner face between the part's back face and its front
 # amount = 0.66                          # final mm thicker where the full amount applies
 # blend = 4.55                           # final mm: smoothstep ramp from the window's start to the full amount
-# min_clearance = { "13:0" = 0.077, "3:0" = 0.051 }  # final mm the region keeps to each neighbouring part,
-#                                        # checked on the final geometry (fit_apply, verify-fit, gate)
+# min_clearance = { "13:0" = 0.076, "3:0" = 0.051 }  # final mm the region keeps to each neighbouring part,
+#                                        # (exact, before the change, rounded down); checked on the final geometry
 # max_overhang_step = 0.11               # final mm: largest outward step from layer to layer in print pose
