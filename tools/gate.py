@@ -71,6 +71,15 @@ it (at most ``DISP_FILE_TOL``), on the fill against its amount (+
 neighbour declared in ``min_clearance`` (at least the declared value) and on
 the largest outward step from layer to layer in print pose (at most the
 declared ``max_overhang_step``).
+A gap zone (``mode = "gap"`` zone) decides on the exact minimum distance of
+the part's faces near the neighbour to the neighbour's wall, measured on the
+output where the whole deficit applies (at least its target: the minimum, not
+a percentile, so that one tight spot fails), on the ligament behind the wall
+(at least ``min_ligament``), on what moved outside the window (at most
+``DISP_FILE_TOL``), on the gap's displacement against ``max_disp`` (+
+``DISP_FILE_TOL``) and on the wall's largest step from layer to layer in print
+pose (at most ``max_overhang_step``); its 5th percentile and median are
+reported only.
 """
 
 from __future__ import annotations
@@ -301,6 +310,35 @@ def evaluate_fit(vf: dict, plan: dict) -> list[dict]:
                              _within(c, mn, None)))
         ms = p.get("max_overhang_step")
         rows.append(_row("engrosado", f"{k} escalón de voladizo por capa en la zona", g.get("overhang_step"),
+                         f"≤ {ms} (antes {_n(g.get('overhang_step_before'), 4)})",
+                         ms is not None and _within(g.get("overhang_step"), None, ms)))
+
+    pm = {g.get("joint"): g for g in vf.get("gaps", [])}
+    for z in plan.get("zones", []):
+        p = z.get("params", {})
+        if p.get("mode") != "gap":
+            continue
+        g = pm.get(p["joint"])
+        if g is None:
+            rows.append(_row("holgura", f"{p['joint']} medido", None, "presente", False))
+            continue
+        k, nb, t = z["part"], p["neighbour"], p["target_final"]
+        rows.append(_row("holgura", f"{k} holgura mínima a {nb} en la zona (exacta)", g.get("gap_min"),
+                         f"≥ {t} (antes {_n(g.get('gap_min_before'), 4)})", _within(g.get("gap_min"), t, None)))
+        rows.append(_row("holgura", f"{k} holgura a {nb}: p5 / mediana", g.get("gap_p5"),
+                         f"informativo (mediana {_n(g.get('gap_median'), 4)})", g.get("gap_p5") is not None,
+                         decides=False))
+        ml = p.get("min_ligament")
+        rows.append(_row("holgura", f"{k} ligamento mínimo detrás de la pared", g.get("ligament"),
+                         f"≥ {ml} (antes {_n(g.get('ligament_before'), 4)})", _within(g.get("ligament"), ml, None)))
+        od = g.get("outside_disp_max")
+        rows.append(_row("holgura", f"{k} desplazamiento fuera de la zona respecto a la retracción sola", od,
+                         f"≤ {DISP_FILE_TOL}", _within(od, None, DISP_FILE_TOL)))
+        fd, fb = g.get("fill_disp_max"), p.get("fill_bound_final")
+        rows.append(_row("holgura", f"{k} desplazamiento de la pared respecto a la retracción sola", fd,
+                         f"≤ {_n(fb, 4)} (max_disp)", fb is not None and _within(fd, None, fb + DISP_FILE_TOL)))
+        ms = p.get("max_overhang_step")
+        rows.append(_row("holgura", f"{k} escalón de voladizo por capa en la pared", g.get("overhang_step"),
                          f"≤ {ms} (antes {_n(g.get('overhang_step_before'), 4)})",
                          ms is not None and _within(g.get("overhang_step"), None, ms)))
 
@@ -613,6 +651,31 @@ def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_
                      f"{_n(g.get('overhang_step'), 4)} ({_n(g.get('max_overhang_step'))}) |")
         L.append("")
 
+    L = S["holguras"] = []
+    if vf.get("gaps"):
+        L += ["## Holguras declaradas\n",
+              "Zona declarada en `fit.toml` (`[[fit.gap]]`): dentro de la ventana, la pared de la pieza se aleja de la "
+              "pared de la pieza vecina hasta quedar a la holgura objetivo, medida en perpendicular a la cara de la "
+              "vecina (sigue su conicidad); solo se quita material y la vecina no se toca. Se mide donde se aplica la "
+              "holgura entera (la ventana menos la transición de sus extremos), antes (origen escalado) y después "
+              "(salida). Mínima: distancia exacta entre triángulos de las caras de la pieza cercanas a la vecina "
+              "(decide; un solo punto estrecho la baja). p5 y mediana: por muestras sobre la pared. Ligamento: "
+              "material más fino detrás de la pared, en horizontal hacia el borde de la pieza. Escalón por capa: lo "
+              "que una capa de la pared sobresale respecto a la de debajo en la pose de impresión, a la mayor altura "
+              "de capa del G-code.\n",
+              "| pieza | vecina | objetivo | mínima antes → después | p5 antes → después | mediana antes → después | "
+              "ligamento antes → después (mínimo) | desplazamiento (máximo) | desplazado fuera de la zona | "
+              "escalón por capa antes → después (máximo) |\n|---|---|---|---|---|---|---|---|---|---|"]
+        for g in vf["gaps"]:
+            L.append(f"| {g['part']} | {g.get('neighbour')} | {_n(g.get('target'))} | {_n(g.get('gap_min_before'), 4)} → "
+                     f"{_n(g.get('gap_min'), 4)} | {_n(g.get('gap_p5_before'), 4)} → {_n(g.get('gap_p5'), 4)} | "
+                     f"{_n(g.get('gap_median_before'), 4)} → {_n(g.get('gap_median'), 4)} | "
+                     f"{_n(g.get('ligament_before'), 4)} → {_n(g.get('ligament'), 4)} ({_n(g.get('min_ligament'))}) | "
+                     f"{_n(g.get('fill_disp_max'), 4)} ({_n(g.get('fill_bound'), 4)}) | {_n(g.get('outside_disp_max'), 4)} | "
+                     f"{_n(g.get('overhang_step_before'), 4)} → {_n(g.get('overhang_step'), 4)} "
+                     f"({_n(g.get('max_overhang_step'))}) |")
+        L.append("")
+
     L = S["fina"] = ["## Zonas finas: cobertura de extrusión\n"]
     L.append("Cobertura: fracción de los puntos que el escalado dejó finos (espesor < 0,42 mm en la geometría "
              "solo escalada, antes del ajuste) que tienen una extrusión de modelo de la misma pieza a menos de "
@@ -691,8 +754,8 @@ def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_
                  f"{'sí' if r['ok'] else 'NO'} | {'sí' if r['decides'] else 'no'} |")
     L.append("")
     annex = ["## Anexo: mediciones\n", "Tablas completas de las que sale el resultado de arriba.\n"]
-    order = ("head", "otras", "impresion"), ("escala", "juntas", "ojos", "malla", "surcos", "engrosados", "fina", "avisos",
-                                             "todas")
+    order = ("head", "otras", "impresion"), ("escala", "juntas", "ojos", "malla", "surcos", "engrosados", "holguras",
+                                             "fina", "avisos", "todas")
     return "\n".join([x for k in order[0] for x in S[k]] + annex + [x for k in order[1] for x in S[k]])
 
 

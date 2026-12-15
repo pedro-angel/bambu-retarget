@@ -568,3 +568,59 @@ def test_nogo_when_a_planned_thickening_is_not_measured():
     vf.pop("thickened")
     go, names = failing(vg_ok(), vf, plan)
     assert not go and names == ["2:0 thicken medido"]
+
+
+# --- declared gap to a neighbour
+def plan_vf_gap(**g):
+    plan, vf = plan_ok(), vf_ok()
+    plan["zones"].append({"part": "2:0", "kind": "reprofile",
+                          "params": {"mode": "gap", "joint": "2:0 gap 3:0", "neighbour": "3:0", "target_final": 0.11,
+                                     "blend_final": 0.1, "min_ligament": 0.66, "max_overhang_step": 0.11,
+                                     "fill_bound_final": 0.12, "max_disp_final": 0.13}})
+    row = {"part": "2:0", "joint": "2:0 gap 3:0", "neighbour": "3:0", "name": "plate", "target": 0.11,
+           "gap_min_before": 0.0222, "gap_p5_before": 0.0418, "gap_median_before": 0.0505, "gap_min": 0.11,
+           "gap_p5": 0.1133, "gap_median": 0.1195, "gap_max": 0.17, "near_faces": 300, "wall_faces": 190,
+           "ligament_before": 0.93, "ligament": 0.86, "min_ligament": 0.66, "max_overhang_step": 0.11,
+           "overhang_step_before": 0.0, "overhang_step": 0.0, "layer": 0.06,
+           "outside_disp_max": 0.0, "back_disp_max": 0.0, "fill_disp_max": 0.106}
+    row.update(g)
+    vf["gaps"] = [row]
+    return plan, vf
+
+
+def test_gap_rows_pass():
+    plan, vf = plan_vf_gap()
+    go, rows = G.decide(vg_ok(), vf, plan)
+    assert go
+    tr = [r for r in rows if r["group"] == "holgura"]
+    assert [(r["name"], r["decides"]) for r in tr] == [
+        ("2:0 holgura mínima a 3:0 en la zona (exacta)", True),
+        ("2:0 holgura a 3:0: p5 / mediana", False),
+        ("2:0 ligamento mínimo detrás de la pared", True),
+        ("2:0 desplazamiento fuera de la zona respecto a la retracción sola", True),
+        ("2:0 desplazamiento de la pared respecto a la retracción sola", True),
+        ("2:0 escalón de voladizo por capa en la pared", True)]
+    md = G.render_report(rows, vg_ok(), vf, plan, "nota")
+    assert "## Holguras declaradas" in md and "0.0222 → 0.1100" in md and "0.9300 → 0.8600 (0.660)" in md
+
+
+@pytest.mark.parametrize("g, bad", [
+    (dict(gap_min=0.10999), "2:0 holgura mínima a 3:0 en la zona (exacta)"),   # the minimum decides, at the target
+    (dict(gap_min=None), "2:0 holgura mínima a 3:0 en la zona (exacta)"),
+    (dict(ligament=0.6599), "2:0 ligamento mínimo detrás de la pared"),
+    (dict(outside_disp_max=0.0011), "2:0 desplazamiento fuera de la zona respecto a la retracción sola"),
+    (dict(fill_disp_max=0.1211), "2:0 desplazamiento de la pared respecto a la retracción sola"),  # 0.12 + 0.001
+    (dict(overhang_step=0.1101), "2:0 escalón de voladizo por capa en la pared"),
+    (dict(overhang_step=None), "2:0 escalón de voladizo por capa en la pared"),
+])
+def test_nogo_on_gap_rows(g, bad):
+    plan, vf = plan_vf_gap(**g)
+    go, names = failing(vg_ok(), vf, plan)
+    assert not go and names == [bad]
+
+
+def test_nogo_when_a_planned_gap_is_not_measured():
+    plan, vf = plan_vf_gap()
+    vf.pop("gaps")
+    go, names = failing(vg_ok(), vf, plan)
+    assert not go and names == ["2:0 gap 3:0 medido"]

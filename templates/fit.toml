@@ -29,3 +29,19 @@
 # min_clearance = { "13:0" = 0.076, "3:0" = 0.051 }  # final mm the region keeps to each neighbouring part,
 #                                        # (exact, before the change, rounded down); checked on the final geometry
 # max_overhang_step = 0.11               # final mm: largest outward step from layer to layer in print pose
+
+# Optional, one table per region (after the [fit] keys): keep a part's wall at a target gap from a neighbouring
+# part's wall, removing material from the part only (fit_plan.gap_zones, meshops.gap_fill; agents/fit-engineer.md).
+# [[fit.gap]]
+# part = "7:0"                           # part key whose wall moves; it needs an assembled pose
+# neighbour = "3:0"                      # part key it must clear; it needs a pose; it does not move
+# center_orig = [-0.79, 0.53, 29.02]     # window centre, assembled pose, original mm (keys as [[fit.groove]])
+# along = [0.0, 0.0, 1.0]                # the axis of the hole or the wall (the fade runs along it)
+# outward = [0.0, -1.0, 0.0]             # orients the box only
+# half_extents_orig = [1.19, 6.86, 6.86] # window half-sizes along / across / outward (original mm); its ends lie
+#                                        # beyond the wall by at least blend, so the whole wall takes the target
+# target = 0.11                          # final mm, perpendicular to the neighbour's faces (it follows their taper)
+# blend = 0.10                           # final mm: smoothstep fade at both ends of the window along its axis
+# min_ligament = 0.66                    # final mm: thinnest material left behind the wall, across the axis
+# max_disp = 0.12                        # final mm: largest displacement the gap may take
+# max_overhang_step = 0.11               # final mm: largest step from layer to layer of the wall in print pose

@@ -35,7 +35,13 @@ part made thicker on its outward side). After the fills, a flip repair that
 moves any vertex outside the windows stops the run, as do flipped triangles
 and new edge-triangle crossings; a thicken zone's region that intersects a
 declared neighbour, or comes closer to it than its ``min_clearance``, on the
-final geometry of both (``thicken_clearance``), stops it too. Each re-profile zone holds the vertices in it
+final geometry of both (``thicken_clearance``), stops it too. A reprofile
+zone with ``mode = "gap"`` (fit.toml ``[[fit.gap]]``) moves the part's wall
+away from its neighbour's output (``meshops.gap_fill``) on the geometry the
+retraction and the other fills give; parts with a gap zone are processed
+last, a neighbour with a gap zone of its own stops the run, and so do a
+ligament below ``min_ligament`` or a gap displacement above ``max_disp``
+(``meshops.gap_stats`` on the output). Each re-profile zone holds the vertices in it
 to its own ``max_disp_final`` (the smallest where zones overlap):
 ``REPROFILE_MAX_DISP`` for socket zones, the groove's own bound for groove
 zones (owner decision 2026-12-13, see ``fit_plan.groove_zones``), amount plus
@@ -66,10 +72,12 @@ def die(msg: str):
     sys.exit(f"fit_apply: {msg}")
 
 
-def apply_part(verts, faces, delta, k, fit, zones_raw):
+def apply_part(verts, faces, delta, k, fit, zones_raw, gap_nb=None):
     """Displace one part. ``k`` = final mm per mesh unit. ``zones_raw`` = zones
-    with centre / axis / down_dir already in this mesh's coordinates.
-    Returns (new vertices in original order, stats)."""
+    with centre / axis / down_dir already in this mesh's coordinates;
+    ``gap_nb`` = {gap zone joint: (vertices, faces) of its neighbour's output
+    in this mesh's coordinates}. Returns (new vertices in original order,
+    stats)."""
     vm, fm, inv = MO.merge_vertices(verts, faces)
     tri_vol = np.einsum("ij,ij->i", vm[fm[:, 0]], np.cross(vm[fm[:, 1]], vm[fm[:, 2]])).sum() / 6
     fo = fm if tri_vol >= 0 else fm[:, ::-1]  # outward orientation for the computation only
@@ -99,11 +107,14 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
     else:
         v1, rinfo = vm.copy(), {"faces_fixed": 0, "flip_rounds": 0, "capped": 0}
     socket_moved = np.zeros(len(vm), bool)
-    grooves, thickened, fill = {}, {}, np.zeros_like(vm)
+    grooves, thickened, gaps, fill = {}, {}, {}, np.zeros_like(vm)
     for z in zones_raw:
         if z["kind"] != "reprofile":
             continue
         p = z["params"]
+        if p.get("mode") == "gap":  # on the geometry the retraction and the other fills give (below)
+            gaps[p["joint"]] = z
+            continue
         if p.get("mode") in WINDOW_MODES:
             # the groove floor / the thickened front moves along the zone's outward axis; added to the retraction
             try:
@@ -144,13 +155,29 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
         ok = np.isfinite(tgt)
         v1[ok] = z["center"] + q[ok] * (tgt[ok] / r[ok])[:, None]
         socket_moved |= ok & (np.abs(tgt - r) > 1e-12)
-    gst, tst = {}, {}
-    if grooves or thickened:
+    gst, tst, pst = {}, {}, {}
+    if grooves or thickened or gaps:
         before_fill = MO.fix_flips(vm, v1, fo)[0]  # what the retraction (and sockets) alone give
         v1 = v1 + fill
+    if gaps:
+        # each gap wall moves away from its neighbour's output by what it lacks, on the geometry the retraction and
+        # the other fills give (the gap is measured on what is printed)
+        base = MO.fix_flips(vm, v1, fo)[0]
+        v1 = base.copy()
+        for jid, z in gaps.items():
+            p = z["params"]
+            if gap_nb is None or jid not in gap_nb:
+                die(f"gap zone {jid}: no neighbour mesh")
+            try:
+                g, gi = MO.gap_fill(v1, fo, z["center"], z["along"], z["outward"], p["half_extents_orig"],
+                                    *gap_nb[jid], p["target_final"] / k, p["blend_final"] / k)
+            except ValueError as e:
+                die(f"gap zone {jid}: {e}")
+            v1 = v1 + g
+            gaps[jid] = (z, gi)
     v2, rounds, touched = MO.fix_flips(vm, v1, fo)
     flipped = int(MO.flipped_faces(vm, v2, fo).sum())
-    if grooves or thickened:
+    if grooves or thickened or gaps:
         # nothing outside the windows (nor behind their inner faces) moves: the flip repair after the fill may not
         # reach out of them
         off = np.linalg.norm(v2[~in_window] - before_fill[~in_window], axis=1).max(initial=0.0) * k
@@ -172,6 +199,25 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
                     "thickness_min_after": r(after["thickness_min"]),
                     # crossings the fill added to the retracted mesh (pairs it did not move are not counted)
                     "new_crossings": len(MO.new_crossings(before_fill, v2, fo))}
+    for jid, (z, gi) in gaps.items():
+        p = z["params"]
+        win = MO.groove_window(vm, z["center"], z["along"], z["outward"], p["half_extents_orig"])
+        try:
+            g = MO.gap_stats(v2, fo, z["center"], z["along"], z["outward"], p["half_extents_orig"], *gap_nb[jid],
+                             p["target_final"] / k, p["blend_final"] / k, GROOVE_STEP / k)
+        except ValueError as e:
+            die(f"gap zone {jid}: {e}")
+        r = lambda x: round(float(x) * k, 5)  # noqa: E731
+        pst[jid] = {"neighbour": p["neighbour"], "target": p["target_final"], "blend": p["blend_final"],
+                    "moved": gi["moved"], "rounds": gi["rounds"], "gap_before": r(gi["gap_before"]),
+                    "gap_min": r(g["gap_min"]), "gap_p5": r(g["gap_p5"]), "gap_median": r(g["gap_median"]),
+                    "gap_max": r(g["gap_max"]), "near_faces": g["near_faces"], "wall_faces": g["wall_faces"],
+                    "ligament": r(g["ligament"]), "min_ligament": p["min_ligament"],
+                    # the gap's own displacement: from the retracted (and otherwise filled) surface
+                    "disp_max": r(np.linalg.norm(v2[win] - base[win], axis=1).max(initial=0.0)),
+                    "max_disp": p["fill_bound_final"],
+                    # crossings the gap added to the retracted mesh (pairs it did not move are not counted)
+                    "new_crossings": len(MO.new_crossings(base, v2, fo))}
     disp = np.linalg.norm(v2 - vm, axis=1) * k
     out = v2[inv]
     limit = max(2 * delta, 0.01)
@@ -197,6 +243,8 @@ def apply_part(verts, faces, delta, k, fit, zones_raw):
         st["groove"] = gst
     if tst:
         st["thicken"] = tst
+    if pst:
+        st["gap"] = pst
     return out, st
 
 
@@ -315,7 +363,16 @@ def main(argv=None) -> int:
     for old in odir.glob("*.npy"):  # files written by an earlier run of this tool
         old.unlink()
     report = {"scale": s, "parts": {}}
-    for key, pp in plan["parts"].items():
+    gap_parts = {z["part"] for z in plan["zones"] if z["params"].get("mode") == "gap"}
+    for z in (z for z in plan["zones"] if z["params"].get("mode") == "gap"):
+        nb = z["params"]["neighbour"]
+        if nb in gap_parts:
+            die(f"gap zone {z['params']['joint']}: its neighbour {nb} has a gap zone of its own (chained gaps)")
+        if nb not in allparts or nb not in poses or z["part"] not in poses:
+            die(f"gap zone {z['params']['joint']}: part or neighbour without mesh or pose")
+    order = [k for k in plan["parts"] if k not in gap_parts] + [k for k in plan["parts"] if k in gap_parts]
+    for key in order:  # parts with a gap zone last: they read their neighbour's output
+        pp = plan["parts"][key]
         delta = float(pp["delta"])
         zones = [z for z in plan["zones"] if z["part"] == key]
         p = allparts[key]
@@ -353,7 +410,19 @@ def main(argv=None) -> int:
             if key not in poses:
                 die(f"part {key} has zones but no pose")
             zr = zones_raw(zones, poses[key])
-        out, st = apply_part(p.verts, p.faces, delta, k, fit, zr)
+        gnb = None
+        if key in gap_parts:
+            gnb = {}
+            for z in zones:
+                if z["params"].get("mode") != "gap":
+                    continue
+                nb = z["params"]["neighbour"]
+                nv = np.load(odir / f"{allparts[nb].part_id}.npy") if report["parts"].get(nb, {}).get("written") \
+                    else allparts[nb].verts
+                M = np.linalg.inv(np.array(poses[key], float)) @ np.array(poses[nb], float)
+                gnb[z["params"]["joint"]] = (I.apply(M, nv), allparts[nb].faces)
+        out, st = apply_part(p.verts, p.faces, delta, k, fit, zr, gnb) if gnb else \
+            apply_part(p.verts, p.faces, delta, k, fit, zr)
         if out.shape != p.verts.shape:
             die(f"part {key}: override has {len(out)} vertices, mesh has {len(p.verts)}")
         if st["flipped"]:
@@ -362,6 +431,13 @@ def main(argv=None) -> int:
             for jid, g in st.get(mode, {}).items():
                 if g["new_crossings"]:
                     die(f"part {key}: {mode} zone {jid} left {g['new_crossings']} new edge-triangle crossings")
+        for jid, g in st.get("gap", {}).items():
+            if g["ligament"] < g["min_ligament"] - 1e-9:
+                die(f"part {key}: gap zone {jid}: ligament {g['ligament']:.4f} mm, below its min_ligament "
+                    f"{g['min_ligament']:g}")
+            if g["disp_max"] > g["max_disp"] + 1e-9:
+                die(f"part {key}: gap zone {jid}: displacement {g['disp_max']:.4f} mm, above its max_disp "
+                    f"{g['max_disp']:g}")
         np.save(odir / f"{p.part_id}.npy", out.astype(np.float64))
         st.update(written=True, mesh_id=p.part_id, source=pp["source"], part_scale=ps)
         report["parts"][key] = st
@@ -375,6 +451,10 @@ def main(argv=None) -> int:
         for jid, g in st.get("thicken", {}).items():
             print(f"        {jid}: {g['amount']} mm outward (blend {g['blend']}), fill max {g['fill_max']}, "
                   f"{g['moved']} vertices, new crossings {g['new_crossings']}")
+        for jid, g in st.get("gap", {}).items():
+            print(f"        {jid}: gap {g['gap_before']} -> min {g['gap_min']} p5 {g['gap_p5']} median {g['gap_median']} "
+                  f"(target {g['target']}), displacement {g['disp_max']} (max {g['max_disp']}), ligament "
+                  f"{g['ligament']} (min {g['min_ligament']}), {g['moved']} vertices, new crossings {g['new_crossings']}")
     for z in (z for z in plan["zones"] if z["params"].get("mode") == "thicken"):
         S = np.diag([s, s, s, 1.0])
 

@@ -1268,3 +1268,217 @@ def test_apply_part_groove_and_thicken_on_one_part(strap):
     assert st["flipped"] == 0 and st["limit_ok"]
     assert st["groove"]["B groove"]["depth_after"] == pytest.approx(0.5, abs=0.005)
     assert st["thicken"]["B thicken"]["fill_max"] == pytest.approx(0.3)
+
+
+# ---- [[fit.gap]]: a part's wall kept a target distance from a neighbour's surface
+
+
+def square_tube(inner=1.0, outer=2.0, z0=0.0, z1=0.6, n=6, taper=0.0):
+    """A plate (z0..z1) with a square hole of half-size ``inner`` (half-size + taper x (z - z0) at height z),
+    outer half-size ``outer``; quads split in triangles, ``n`` divisions per side, 3 rows in z."""
+    zs = np.linspace(z0, z1, 4)
+    def ring(h, z):
+        t = np.linspace(-h, h, n + 1)[:-1]
+        return np.vstack([np.c_[t, np.full(n, -h)], np.c_[np.full(n, h), t], np.c_[-t, np.full(n, h)],
+                          np.c_[np.full(n, -h), -t]]), z
+    loops_in = [np.c_[ring(inner + taper * (z - z0), z)[0], np.full(4 * n, z)] for z in zs]
+    loops_out = [np.c_[ring(outer, z)[0], np.full(4 * n, z)] for z in zs]
+    m = 4 * n
+    v = np.vstack(loops_in + loops_out)
+    f = []
+    def band(a, b, flip):
+        for j in range(m):
+            q = [a + j, a + (j + 1) % m, b + (j + 1) % m, b + j]
+            f.extend([[q[0], q[2], q[1]], [q[0], q[3], q[2]]] if flip else [[q[0], q[1], q[2]], [q[0], q[2], q[3]]])
+    for i in range(3):
+        band(i * m, (i + 1) * m, True)                  # inner wall, faces the hole
+        band(4 * m + i * m, 4 * m + (i + 1) * m, False)  # outer wall
+    band(0, 4 * m, False)                               # bottom ring
+    band(3 * m, 7 * m, True)                            # top ring
+    tm = trimesh.Trimesh(v, np.array(f), process=False)
+    if tm.volume < 0:
+        tm.invert()
+    return np.asarray(tm.vertices), np.asarray(tm.faces)
+
+
+def frustum(h0=0.95, h1=0.8, z0=-1.0, z1=2.0, subdiv=2):
+    """A square stem tapering upward: half-size h0 at z0, h1 at z1."""
+    v, f = box((2.0, 2.0, z1 - z0), subdiv=subdiv)
+    v[:, 2] = (v[:, 2] + (z1 - z0) / 2) + z0
+    h = h0 + (h1 - h0) * (v[:, 2] - z0) / (z1 - z0)
+    v[:, :2] *= h[:, None]
+    return v, f
+
+
+GAP = dict(center=[0.0, 0.0, 0.3], along=[0, 0, 1.0], outward=[0, -1.0, 0], half_extents=[0.5, 2.5, 2.5])
+
+
+def test_gap_fill_moves_the_wall_to_the_target_along_the_taper():
+    v, f = square_tube(inner=1.0, outer=2.0)
+    nv, nf = frustum(h0=0.95, h1=0.80, z0=-1.0, z1=2.0)       # gap 0.05 at z -1 growing upward
+    disp, info = MO.gap_fill(v, f, nb_vertices=nv, nb_faces=nf, target=0.2, blend=0.05, **GAP)
+    out = v + disp
+    # every wall vertex ends at least 0.2 from the stem, measured perpendicular to the stem's tapered face
+    g = MO.window_clearance(out, f, others={"stem": (nv, nf)}, spacing=0.02, **GAP)["stem"]
+    assert 0.2 <= g < 0.2 * (1 + 2e-4)          # exact face distances; gap_fill aims 0.01 % past the target
+    # the wall moved perpendicular to the stem's face: its direction has the taper's z component
+    wall = np.linalg.norm(disp, axis=1) > 0
+    slope = (0.95 - 0.80) / 3.0
+    # the middle of each side (next to the sharp corners the facets must also clear the stem's sharp edges)
+    flat = wall & (np.abs(v[:, :2]).min(1) < 0.34)
+    d = disp[flat] / np.linalg.norm(disp[flat], axis=1)[:, None]
+    assert np.allclose(np.abs(d[:, 2]) / np.linalg.norm(d[:, :2], axis=1), slope, atol=1e-9)
+    # the lowest flats lack most: perpendicular gap (1.0 - 0.9) / sqrt(1 + slope^2) at z 0
+    assert info["moved"] == int(wall.sum())
+    aim = 0.2 * (1 + MO.GAP_AIM)
+    assert np.linalg.norm(disp[flat], axis=1).max() == pytest.approx(aim - 0.1 / np.sqrt(1 + slope ** 2), abs=1e-9)
+    # the outer wall and everything farther than the target stays
+    outer = np.abs(v[:, :2]).max(1) > 1.5
+    assert np.all(disp[outer] == 0)
+
+
+def test_gap_fill_fades_at_the_window_ends():
+    v, f = square_tube(inner=1.0, outer=2.0, z0=0.0, z1=0.6)  # hole wall rows at z 0, 0.2, 0.4, 0.6
+    nv, nf = frustum(h0=0.95, h1=0.95)
+    win = dict(GAP, center=[0.0, 0.0, 0.3], half_extents=[0.3, 2.5, 2.5])
+    inner = np.abs(v[:, :2]).max(1) < 1.5
+    flat = inner & (np.abs(v[:, :2]).min(1) < 0.34)            # middle of each side
+    rim = inner & ((v[:, 2] == 0.0) | (v[:, 2] == 0.6))
+    row = flat & (np.abs(v[:, 2] - 0.2) < 1e-9)
+    lack = 0.2 * (1 + MO.GAP_AIM) - 0.05
+    for blend, fade in ((0.1, 1.0), (0.3, (2 / 3) ** 2 * (3 - 4 / 3))):  # 0.2 from the end: smoothstep(0.2 / blend)
+        disp, _ = MO.gap_fill(v, f, nb_vertices=nv, nb_faces=nf, target=0.2, blend=blend, **win)
+        mag = np.linalg.norm(disp, axis=1)
+        assert rim.any() and np.allclose(mag[rim], 0.0)        # at the window's ends: nothing
+        assert row.sum() == 12 and np.allclose(mag[row], lack * fade, atol=1e-12)
+
+
+@pytest.mark.parametrize("kw, match", [
+    (dict(target=0.0), "target"),
+    (dict(blend=0.0), "blend"),
+    (dict(blend=0.6), "blend"),
+    (dict(nb_shift=[5.0, 0, 0]), "no wall of the neighbour"),
+    (dict(nb_grow=0.3), "inside the neighbour"),
+])
+def test_gap_fill_fails_loudly(kw, match):
+    v, f = square_tube()
+    nv, nf = frustum(h0=0.95 + kw.pop("nb_grow", 0.0), h1=0.80 + 0.0)
+    nv = nv + np.array(kw.pop("nb_shift", [0, 0, 0.0]))
+    args = dict(target=0.2, blend=0.05)
+    args.update(kw)
+    with pytest.raises(ValueError, match=match):
+        MO.gap_fill(v, f, nb_vertices=nv, nb_faces=nf, **args, **GAP)
+
+
+def test_ligament_along_the_displacement():
+    v, f = square_tube(inner=1.0, outer=2.0)
+    nv, nf = frustum(h0=0.95, h1=0.95)
+    disp, info = MO.gap_fill(v, f, nb_vertices=nv, nb_faces=nf, target=0.2, blend=0.05, **GAP)
+    out = v + disp
+    mid = [i for i in info["wall_faces"] if np.abs(out[f[i]][:, :2]).min(1).max() < 0.34]
+    lig = MO.gap_ligament(out, f, mid, nv, nf, along=[0, 0, 1.0])
+    assert lig == pytest.approx(2.0 - 0.95 - 0.2 * (1 + MO.GAP_AIM), abs=1e-9)   # outer half-size minus the new hole
+    assert MO.gap_ligament(out, f, info["wall_faces"], nv, nf, along=[0, 0, 1.0]) <= lig
+
+
+def test_gap_stats_and_face_overhang():
+    v, f = square_tube(inner=1.0, outer=2.0)
+    nv, nf = frustum(h0=0.95, h1=0.95)
+    disp, info = MO.gap_fill(v, f, nb_vertices=nv, nb_faces=nf, target=0.2, blend=0.05, **GAP)
+    st = MO.gap_stats(v + disp, f, nb_vertices=nv, nb_faces=nf, target=0.2, blend=0.05, spacing=0.02, **GAP)
+    assert 0.2 <= st["gap_min"] < 0.2 * (1 + 2e-4) and st["gap_median"] >= 0.2
+    assert st["wall_faces"] > 0 and 0.8 < st["ligament"] <= 0.85 + 1e-6
+    before = MO.gap_stats(v, f, nb_vertices=nv, nb_faces=nf, target=0.2, blend=0.05, spacing=0.02, **GAP)
+    assert before["gap_min"] == pytest.approx(0.05, abs=1e-6)
+    # a hole narrowing upward (taper -0.1 per unit height): its wall looks down, each 0.06 layer stands 0.006 out
+    tv, tf = square_tube(inner=1.0, outer=2.0, taper=-0.1)
+    wall = [i for i in range(len(tf)) if np.abs(tv[tf[i]][:, :2]).max() < 1.5 and np.ptp(tv[tf[i]][:, 2]) > 0]
+    assert MO.face_overhang(tv, tf, wall, 0.06) == pytest.approx(0.006, rel=1e-6)
+    assert MO.face_overhang(tv, tf, wall, 0.06, up=(0, 0, -1.0)) == 0.0
+
+
+def gap_decl(**kw):
+    d = {"part": "P", "neighbour": "S", "center_orig": [0.0, 0.0, 0.3], "along": [0, 0, 1.0], "outward": [0, -1.0, 0],
+         "half_extents_orig": [0.5, 2.5, 2.5], "target": 0.2, "blend": 0.05, "min_ligament": 0.5, "max_disp": 0.2,
+         "max_overhang_step": 0.11}
+    d.update(kw)
+    return d
+
+
+def gap_asm():
+    v, f = square_tube(inner=1.0, outer=2.0)
+    nv, nf = frustum(h0=0.95, h1=0.80)
+    return {"P": trimesh.Trimesh(v, f, process=False), "S": trimesh.Trimesh(nv, nf, process=False)}
+
+
+def test_gap_zone_from_declaration():
+    (z,) = FP.gap_zones([gap_decl()], gap_asm(), 1.0, {"P": 1.0, "S": 1.0}, {"P": 0.01, "S": 0.0})
+    p = z["params"]
+    assert z["part"] == "P" and z["kind"] == "reprofile" and p["mode"] == "gap" and p["joint"] == "P gap S"
+    assert p["neighbour"] == "S" and p["target_final"] == 0.2 and p["blend_final"] == 0.05
+    assert p["min_ligament"] == 0.5 and p["fill_bound_final"] == 0.2 and p["max_disp_final"] == pytest.approx(0.22)
+    assert p["gap_before_final"] == pytest.approx(0.1 / np.sqrt(1 + 0.05 ** 2), abs=1e-6)
+    # the stem's sharp edges: the hole's corners move most, the flats 0.2 - 0.1 / sqrt(1 + 0.05^2)
+    assert 0.10 < p["disp_predicted_final"] <= 0.2 and p["max_overhang_step"] == 0.11
+    assert 0.86 < p["ligament_predicted_final"] < 2.0 - 1.09   # outer 2.0 minus the stem half 0.925..0.895 + ~0.2
+
+
+@pytest.mark.parametrize("decl, match", [
+    (gap_decl(depth=1.0), "unknown key"),
+    (gap_decl(neighbour="X"), "neighbour 'X' has no assembled pose"),
+    (gap_decl(neighbour="P"), "neighbour is the part itself"),
+    (gap_decl(target=0), "target must be a positive"),
+    (gap_decl(min_ligament=-1), "min_ligament must be a positive"),
+    (gap_decl(max_disp=0.05), "above its max_disp 0.05"),
+    (gap_decl(min_ligament=0.95), "ligament .* below its min_ligament 0.95"),
+])
+def test_gap_zone_rejects(decl, match):
+    with pytest.raises(SystemExit) as ex:
+        FP.gap_zones([decl], gap_asm(), 1.0, {"P": 1.0, "S": 1.0}, {"P": 0.0, "S": 0.0})
+    msg = str(ex.value.code)
+    assert msg.startswith("fit_plan: ") and "\n" not in msg
+    assert __import__("re").search(match, msg), msg
+
+
+def test_apply_part_gap_on_the_retracted_wall_against_the_neighbour_output():
+    import fit_apply as FAp
+
+    asm = gap_asm()
+    (z,) = FP.gap_zones([gap_decl()], asm, 1.0, {"P": 1.0, "S": 1.0}, {"P": 0.01, "S": 0.0})
+    v, f = asm["P"].vertices, asm["P"].faces
+    zr = FAp.zones_raw([z], np.eye(4))
+    nb = {z["params"]["joint"]: (asm["S"].vertices, asm["S"].faces)}
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    out, st = FAp.apply_part(v, f, 0.01, 1.0, fit, zr, nb)
+    g = st["gap"]["P gap S"]
+    assert 0.2 <= g["gap_min"] < 0.2 * (1 + 2e-4) and g["gap_p5"] >= 0.2
+    assert g["gap_before"] == pytest.approx(0.1 / np.sqrt(1 + 0.05 ** 2) + 0.01, abs=1e-3)  # retraction counted
+    assert 0.08 < g["disp_max"] <= g["max_disp"] == 0.2 and g["new_crossings"] == 0 and st["flipped"] == 0
+    assert 0.84 < g["ligament"] < 0.90 and g["min_ligament"] == 0.5     # the outer wall retracts 0.01 too
+    # the outer wall keeps the retraction alone
+    ref, _ = FAp.apply_part(v, f, 0.01, 1.0, fit, [])
+    outer = np.abs(v[:, :2]).max(1) > 1.5
+    assert np.allclose(out[outer], ref[outer], atol=1e-12)
+    # the neighbour's output decides: a neighbour 0.05 wider needs more
+    wide = {"P gap S": (asm["S"].vertices * [1.05, 1.05, 1.0], asm["S"].faces)}
+    _, st2 = FAp.apply_part(v, f, 0.01, 1.0, fit, zr, wide)
+    assert st2["gap"]["P gap S"]["gap_min"] >= 0.2 and st2["gap"]["P gap S"]["disp_max"] > g["disp_max"]
+    with pytest.raises(SystemExit, match="no neighbour mesh"):
+        FAp.apply_part(v, f, 0.01, 1.0, fit, zr)
+
+
+def test_gap_measure_before_and_after_in_final_mm():
+    import fit_apply as FAp
+    import verify_fit as V
+
+    asm = gap_asm()
+    (z,) = FP.gap_zones([gap_decl()], asm, 1.0, {"P": 1.0, "S": 1.0}, {"P": 0.0, "S": 0.0})
+    v, f = asm["P"].vertices, asm["P"].faces
+    nb = (asm["S"].vertices, asm["S"].faces)
+    out, _ = FAp.apply_part(v, f, 0.0, 1.0, {"thin_guard": 0.22, "thin_ramp": 0.05}, FAp.zones_raw([z], np.eye(4)),
+                            {"P gap S": nb})
+    # the zone is at original scale; at s = 1 the final frame is the same
+    g = V.gap_measure(z, 1.0, v, f, out, f, nb, nb)
+    assert g["gap_min_before"] == pytest.approx(0.1 / np.sqrt(1 + 0.05 ** 2), abs=1e-4)
+    assert 0.2 <= g["gap_min"] < 0.2002 and g["gap_p5"] >= 0.2 and g["target"] == 0.2
+    assert g["ligament"] < g["ligament_before"] and len(g["faces"]) == g["wall_faces"] > 0

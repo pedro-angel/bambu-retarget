@@ -34,6 +34,11 @@ outward side inside the window, ramping in over ``blend``; its bound is the
 amount (plus the retraction limit for the window), and the plan exits if the
 thickened region would intersect a declared neighbour or come closer to it
 than its ``min_clearance``.
+Each ``[[fit.gap]]`` table becomes a ``reprofile`` zone with ``mode =
+"gap"`` (``gap_zones``): inside the window the part's wall moves away from
+the neighbour's wall until it is ``target`` from it (material removed, the
+neighbour untouched); the plan predicts the displacement and the ligament on
+the scaled-only geometry and exits if either breaks its declared bound.
 
 Zone coordinates (``center``, ``radius``, ``params.axis``, ``params.down_dir``)
 are in the assembled pose at original scale (poses are rigid, so they equal
@@ -66,7 +71,9 @@ GROOVE_STEP = 0.02         # final mm: ray grid of a groove profile (fit_plan, f
 GROOVE_KEYS = ("part", "center_orig", "along", "outward", "half_extents_orig", "depth")
 THICKEN_KEYS = ("part", "center_orig", "along", "outward", "half_extents_orig", "amount", "blend", "min_clearance",
                 "max_overhang_step")
-WINDOW_MODES = ("groove", "thicken")  # reprofile zones given by a window (meshops.groove_window), not a sphere
+GAP_KEYS = ("part", "neighbour", "center_orig", "along", "outward", "half_extents_orig", "target", "blend",
+            "min_ligament", "max_disp", "max_overhang_step")
+WINDOW_MODES = ("groove", "thicken", "gap")  # reprofile zones given by a window (meshops.groove_window), not a sphere
 
 
 def die(msg: str):
@@ -459,6 +466,69 @@ def thicken_zones(decls: list, asm: dict, s: float, part_scale: dict, deltas: di
     return zones
 
 
+def gap_zones(decls: list, asm: dict, s: float, part_scale: dict, deltas: dict) -> list[dict]:
+    """Zones of the ``[[fit.gap]]`` declarations of fit.toml: a part's wall
+    kept at a target gap from a neighbouring part's wall inside a window.
+
+    Each declaration names a part with an assembled pose (``part``), the
+    ``neighbour`` whose wall it must clear (another posed part, which does not
+    move), a window as ``[[fit.groove]]`` gives it (``center_orig``,
+    ``along``, ``outward`` (it only orients the box), ``half_extents_orig``,
+    assembled pose, original scale), the ``target`` gap, the ``blend`` of the
+    fade at the window's ends along ``along``, ``min_ligament`` (thinnest
+    material to leave behind the wall), ``max_disp`` (largest displacement
+    the gap may take) and ``max_overhang_step`` (print pose, checked by
+    verify-fit and the gate), all final mm. ``meshops.gap_fill`` is run on the
+    part against the neighbour in the assembled pose at scaled-only geometry;
+    its largest displacement and the ligament after it
+    (``meshops.gap_ligament``) are predictions: fit_apply recomputes the gap
+    on the final geometry, retraction included, and checks both bounds there.
+    The zone is a ``reprofile`` zone with ``mode = "gap"``; its bound is
+    ``max_disp`` (``fill_bound_final``), the window's displacement bound
+    ``max_disp_final`` adds the part's retraction limit ``max(2 delta,
+    0.01)``. Exits naming the declaration on an unknown or missing key, a bad
+    value, a ``gap_fill`` refusal, or a predicted displacement or ligament
+    beyond its bound."""
+    zones = []
+    for i, d in enumerate(decls, 1):
+        what = f"[[fit.gap]] #{i}"
+        key, c, al, ou, he = _window_decl(d, what, GAP_KEYS, asm)
+        nb = d["neighbour"]
+        if nb == key:
+            die(f"{what}: the neighbour is the part itself ({key})")
+        if nb not in asm:
+            die(f"{what}: neighbour {nb!r} has no assembled pose")
+        target = _positive(d["target"], what, "target")
+        blend = _positive(d["blend"], what, "blend")
+        lig_min = _positive(d["min_ligament"], what, "min_ligament")
+        dmax = _positive(d["max_disp"], what, "max_disp")
+        step_max = _positive(d["max_overhang_step"], what, "max_overhang_step")
+        k = s * part_scale[key]
+        m, n = asm[key], asm[nb]
+        try:
+            _, ea, _, eo = MO.groove_frame(c, al, ou)
+            disp, info = MO.gap_fill(m.vertices, m.faces, c, al, ou, he, n.vertices, n.faces, target / k, blend / k)
+        except ValueError as e:
+            die(f"{what} on part {key}: {e}")
+        if info["disp_max"] * k > dmax + 1e-9:
+            die(f"{what} on part {key}: the gap needs a displacement of {info['disp_max'] * k:.4f} mm, above its "
+                f"max_disp {dmax:g} (final mm)")
+        lig = MO.gap_ligament(m.vertices + disp, m.faces, info["wall_faces"], n.vertices, n.faces, ea) * k
+        if lig < lig_min - 1e-9:
+            die(f"{what} on part {key}: the ligament left would be {lig:.4f} mm, below its min_ligament "
+                f"{lig_min:g} (final mm)")
+        lim = max(2 * round(float(deltas[key]), 5), 0.01)
+        zones.append({"part": key, "kind": "reprofile", "center": c,
+                      "params": {"joint": f"{key} gap {nb}", "mode": "gap", "neighbour": nb, "along": ea.tolist(),
+                                 "outward": eo.tolist(), "half_extents_orig": he, "target_final": target,
+                                 "blend_final": blend, "min_ligament": lig_min, "max_overhang_step": step_max,
+                                 "gap_before_final": round(info["gap_before"] * k, 6),
+                                 "disp_predicted_final": round(info["disp_max"] * k, 5),
+                                 "ligament_predicted_final": round(lig, 4), "n_vertices_moved": info["moved"],
+                                 "fill_bound_final": dmax, "max_disp_final": round(dmax + lim, 5)}})
+    return zones
+
+
 # --------------------------------------------------------------------------
 # geometry
 # --------------------------------------------------------------------------
@@ -703,6 +773,7 @@ def main(argv=None) -> int:
 
     zones += groove_zones(fit.get("groove", []), asm, s, part_scale, {k: v["delta"] for k, v in parts_out.items()})
     zones += thicken_zones(fit.get("thicken", []), asm, s, part_scale, {k: v["delta"] for k, v in parts_out.items()})
+    zones += gap_zones(fit.get("gap", []), asm, s, part_scale, {k: v["delta"] for k, v in parts_out.items()})
 
     jrows = []
     for i, j in enumerate(joints):
@@ -766,6 +837,10 @@ def main(argv=None) -> int:
                   f"{p['n_vertices_moved']} vertices; clearance before -> predicted "
                   + ", ".join(f"{nb} {p['clearance_before_final'][nb]} -> {p['clearance_predicted_final'][nb]} "
                               f"(min {x})" for nb, x in p["min_clearance"].items()))
+        elif p.get("mode") == "gap":
+            print(f"  gap {z['part']} from {p['neighbour']}: target {p['target_final']} mm, before "
+                  f"{p['gap_before_final']}, predicted displacement {p['disp_predicted_final']} (max {p['fill_bound_final']}), "
+                  f"ligament {p['ligament_predicted_final']} (min {p['min_ligament']})")
     print(f"wrote {out}", file=sys.stderr)
     return 0
 
