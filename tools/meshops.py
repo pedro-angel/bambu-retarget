@@ -1319,23 +1319,6 @@ def closest_on_triangles(p, a, b, c) -> np.ndarray:
     return out
 
 
-def _grid_samples(tri: np.ndarray, h: float) -> np.ndarray:
-    """Deterministic samples of triangles (n x 3 x 3): a barycentric grid with
-    ``ceil(longest edge / h)`` steps per edge, so every point of a triangle
-    lies within ``h`` of a sample."""
-    e = np.linalg.norm(tri - np.roll(tri, 1, axis=1), axis=2).max(1)
-    n = np.maximum(1, np.ceil(e / h).astype(int))
-    out = []
-    for k in np.unique(n):
-        i, j = np.meshgrid(np.arange(k + 1), np.arange(k + 1), indexing="ij")
-        m = i + j <= k
-        b = np.c_[i[m], j[m]] / k
-        t = tri[n == k]
-        out.append((t[:, None, 0] + b[None, :, :1] * (t[:, None, 1] - t[:, None, 0])
-                    + b[None, :, 1:] * (t[:, None, 2] - t[:, None, 0])).reshape(-1, 3))
-    return np.vstack(out)
-
-
 def winding_number(vertices, faces, pts) -> np.ndarray:
     """Generalised winding number of each point with respect to the mesh (sum
     of the signed solid angles of the triangles / 4 pi, Van Oosterom and
@@ -1360,25 +1343,55 @@ def winding_number(vertices, faces, pts) -> np.ndarray:
 WINDING_SAMPLES = 64    # samples nearest a neighbour tested for being inside it (window_clearance)
 
 
+def segment_distances(p0, p1, q0, q1) -> np.ndarray:
+    """Distance between segments p0-p1 and q0-q1, row by row (n x 3 each);
+    closest points as in Ericson, Real-Time Collision Detection, 5.1.9."""
+    d1, d2, r = p1 - p0, q1 - q0, p0 - q0
+    a = np.einsum("ij,ij->i", d1, d1)
+    e = np.einsum("ij,ij->i", d2, d2)
+    f = np.einsum("ij,ij->i", d2, r)
+    c = np.einsum("ij,ij->i", d1, r)
+    b = np.einsum("ij,ij->i", d1, d2)
+    eps = 1e-30
+    den = a * e - b * b
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = np.where(den > eps * np.maximum(a * e, eps), np.clip((b * f - c * e) / den, 0, 1), 0.0)
+        s = np.where(a <= eps, 0.0, s)
+        t = np.where(e <= eps, 0.0, (b * s + f) / np.where(e <= eps, 1.0, e))
+        s = np.where(t < 0, np.where(a <= eps, 0.0, np.clip(-c / np.where(a <= eps, 1.0, a), 0, 1)), s)
+        s = np.where(t > 1, np.where(a <= eps, 0.0, np.clip((b - c) / np.where(a <= eps, 1.0, a), 0, 1)), s)
+    t = np.clip(t, 0, 1)
+    return np.linalg.norm((p0 + d1 * s[:, None]) - (q0 + d2 * t[:, None]), axis=1)
+
+
+def triangle_distances(A, B) -> np.ndarray:
+    """Distance between triangles A[i] and B[i] (n x 3 x 3 each) that do not
+    cross: the smallest of the six vertex-triangle and nine edge-edge
+    distances (0 is not detected for crossing triangles; see window_clearance)."""
+    A, B = np.asarray(A, float), np.asarray(B, float)
+    d = np.full(len(A), np.inf)
+    for i in range(3):
+        d = np.minimum(d, np.linalg.norm(A[:, i] - closest_on_triangles(A[:, i], B[:, 0], B[:, 1], B[:, 2]), axis=1))
+        d = np.minimum(d, np.linalg.norm(B[:, i] - closest_on_triangles(B[:, i], A[:, 0], A[:, 1], A[:, 2]), axis=1))
+    for i in range(3):
+        for j in range(3):
+            d = np.minimum(d, segment_distances(A[:, i], A[:, (i + 1) % 3], B[:, j], B[:, (j + 1) % 3]))
+    return d
+
+
 def window_clearance(vertices, faces, center, along, outward, half_extents, others: dict, spacing: float) -> dict:
     """Signed smallest distance from the part's surface in the window region
-    (faces with a vertex in ``window_region``, sampled about every
-    ``spacing``, vertices and centroids included) to each mesh of ``others``
-    ({name: (vertices, faces)}, closed meshes).
-
-    The distance is exact over the samples: the neighbour's triangles near the
-    region are sampled on a grid fine enough that every point of them lies
-    within ``h`` of a grid sample (``h`` = ``spacing``, doubled while that makes
-    more than 3 million samples), which bounds the minimum from above; the
-    samples within ``h`` of that bound are then measured exactly against every
-    triangle that can be closer (point-triangle distance, candidates by
-    centroid distance minus the triangle's radius). The ``WINDING_SAMPLES``
-    samples nearest the neighbour are tested for being inside it
-    (``winding_number`` > 0.5, the neighbour oriented outward by its signed
-    volume): if any is, the parts intersect and the result is negative, minus
-    the largest of their distances to the neighbour's surface grid (where two
-    surfaces cross, that is about the depth the tested samples reach, not the
-    full depth). Units of the meshes. Returns {name: distance}."""
+    (faces with a vertex in ``window_region``) to each mesh of ``others``
+    ({name: (vertices, faces)}, closed meshes), exact: the smallest
+    triangle-to-triangle distance (``triangle_distances``) over every pair
+    that can be closer than an upper bound (the nearest vertex pair), pairs
+    pruned by centroid distance minus both triangles' radii. The
+    ``WINDING_SAMPLES`` points of the region (its vertices, centroids and
+    samples every ``spacing``) nearest the neighbour are tested for being
+    inside it (``winding_number`` > 0.5, the neighbour oriented outward by its
+    signed volume): if any is, the parts intersect and the result is negative,
+    minus the largest of their distances to the neighbour's vertices. Units of
+    the meshes. Returns {name: distance}."""
     from scipy.spatial import cKDTree
 
     v = np.asarray(vertices, float)
@@ -1387,46 +1400,41 @@ def window_clearance(vertices, faces, center, along, outward, half_extents, othe
     ff = f[reg[f].any(1)]
     if not len(ff):
         raise ValueError("no surface of the part in the window")
-    pts = _sample_faces(v, ff, spacing)
+    ta = v[ff]
+    ca = ta.mean(1)
+    ra = np.linalg.norm(ta - ca[:, None, :], axis=2).max(1)
+    rv = np.unique(ff)
+    pts = np.vstack([v[rv], ca, _sample_faces(v, ff, spacing)])
     out = {}
     for name, (ov, of) in others.items():
         ov, of = np.asarray(ov, float), np.asarray(of)
         vol = np.einsum("ij,ij->i", ov[of[:, 0]], np.cross(ov[of[:, 1]], ov[of[:, 2]])).sum()
         of = of if vol >= 0 else of[:, ::-1]
         dv, _ = cKDTree(ov).query(pts)
-        tri = ov[of]
-        g0 = float(dv.min())                        # the minimum is at most the nearest-vertex distance
-        lo, hi = pts.min(0) - g0, pts.max(0) + g0
-        near = np.flatnonzero((tri.max(1) >= lo).all(1) & (tri.min(1) <= hi).all(1))
-        tri = tri[near]
-        h = float(spacing)
-        e = np.linalg.norm(tri - np.roll(tri, 1, axis=1), axis=2).max(1)
-        while (((np.ceil(e / h) + 1) * (np.ceil(e / h) + 2)) / 2).sum() > 3_000_000:
-            h *= 2
-        ds, _ = cKDTree(_grid_samples(tri, h)).query(pts)
-        test = np.argsort(ds, kind="stable")[:WINDING_SAMPLES]
+        test = np.argsort(dv, kind="stable")[:WINDING_SAMPLES]
         inside = winding_number(ov, of, pts[test]) > 0.5
         if inside.any():
-            out[name] = -float(ds[test][inside].max())
+            out[name] = -float(dv[test][inside].max())
             continue
-        G = float(ds.min())                         # upper bound of the minimum (a distance to surface points)
-        P = pts[ds - h <= G]                        # only these can be closer than G
-        cen = tri.mean(1)
-        rad = np.linalg.norm(tri - cen[:, None, :], axis=2).max(1)
+        G = float(dv.min())                         # upper bound: a vertex pair
+        tb = ov[of]
+        cb = tb.mean(1)
+        rb = np.linalg.norm(tb - cb[:, None, :], axis=2).max(1)
         best = G
-        cls = np.floor(np.log2(np.maximum(rad, 1e-300))).astype(int)
+        cls = np.floor(np.log2(np.maximum(rb, 1e-300))).astype(int)
+        tree_a = cKDTree(ca)
         for c in np.unique(cls):
             fc = np.flatnonzero(cls == c)
-            lists = cKDTree(cen[fc]).query_ball_point(P, G + float(rad[fc].max()))
-            cnt = np.fromiter((len(x) for x in lists), int, count=len(P))
+            lists = cKDTree(cb[fc]).query_ball_tree(tree_a, best + float(rb[fc].max()) + float(ra.max()))
+            cnt = np.fromiter((len(x) for x in lists), int, count=len(fc))
             if not cnt.sum():
                 continue
-            pi = np.repeat(np.arange(len(P)), cnt)
-            fi = fc[np.fromiter((j for x in lists for j in x), int, count=int(cnt.sum()))]
-            for s0 in range(0, len(pi), 500_000):
-                a, b = pi[s0:s0 + 500_000], fi[s0:s0 + 500_000]
-                q = closest_on_triangles(P[a], tri[b, 0], tri[b, 1], tri[b, 2])
-                best = min(best, float(np.linalg.norm(P[a] - q, axis=1).min()))
+            jb = np.repeat(fc, cnt)
+            ia = np.fromiter((i for x in lists for i in x), int, count=int(cnt.sum()))
+            keep = np.linalg.norm(ca[ia] - cb[jb], axis=1) <= best + ra[ia] + rb[jb]
+            ia, jb = ia[keep], jb[keep]
+            for s0 in range(0, len(ia), 200_000):
+                best = min(best, float(triangle_distances(ta[ia[s0:s0 + 200_000]], tb[jb[s0:s0 + 200_000]]).min()))
         out[name] = best
     return out
 

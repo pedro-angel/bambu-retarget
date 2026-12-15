@@ -1047,6 +1047,30 @@ def test_window_clearance_signed_minimum_to_each_neighbour():
     assert got["far"] > 15.0
 
 
+def test_window_clearance_is_exact_whatever_the_sampling():
+    # a cube turned 45 deg about z whose vertical edge stands 0.3 in front of the slab's face, off every vertex
+    # and centroid of the face's triangles: the clearance is the exact 0.3 even with a coarse spacing
+    v, f = slab()
+    nb_v, nb_f = box((1.0, 1.0, 1.0))
+    rot = trimesh.transformations.rotation_matrix(np.pi / 4, [0, 0, 1.0])[:3, :3]
+    nb_v = nb_v @ rot.T
+    nb_v = nb_v + [1.33, -1.7 - 0.3 - np.sqrt(0.5), 0.27]
+    for spacing in (0.02, 0.5, 2.0):
+        got = MO.window_clearance(v, f, others={"edge": (nb_v, nb_f)}, spacing=spacing, **THICK)
+        assert got["edge"] == pytest.approx(0.3, abs=1e-9)
+
+
+def test_segment_distances_and_triangle_pairs():
+    p0, p1 = np.array([[0.0, 0, 0], [0, 0, 0]]), np.array([[1.0, 0, 0], [1.0, 0, 0]])
+    q0, q1 = np.array([[0.5, 1.0, -1.0], [2.0, 1.0, 0]]), np.array([[0.5, 1.0, 1.0], [3.0, 1.0, 0]])
+    assert np.allclose(MO.segment_distances(p0, p1, q0, q1), [1.0, np.sqrt(2.0)])
+    a = np.array([[[0.0, 0, 0], [1.0, 0, 0], [0, 1.0, 0]]])
+    b = np.array([[[0.2, 0.2, 0.5], [0.3, 0.2, 2.0], [0.2, 0.3, 2.0]]])   # a vertex 0.5 above the inside
+    assert MO.triangle_distances(a, b)[0] == pytest.approx(0.5)
+    c = np.array([[[2.0, -1.0, 0.4], [2.0, 2.0, 0.4], [3.0, 0.5, 0.4]]])  # edge-to-edge, parallel planes apart
+    assert MO.triangle_distances(a, c)[0] == pytest.approx(float(np.hypot(1.0, 0.4)))  # a's vertex to c's edge
+
+
 def test_overhang_steps_of_a_thickened_front_in_print_pose():
     # print pose = this frame, up = +z: layers 0.06 apart across the slab; with the ramp along x there is no
     # outward step from layer to layer, with the ramp along z (up) the step is the ramp's slope times the layer
