@@ -23,6 +23,11 @@ uses; callers convert final millimetres to mesh units before calling.
 * ``groove_profile`` / ``groove_fill`` - depth and wall thickness of a groove
                        in a declared window, and the displacement along the
                        window's outward axis that makes it shallower.
+* ``thicken_fill``   - displacement along the same window's outward axis that
+                       makes a part thicker on its visible side (ramp along
+                       the window, walls stretched behind the front);
+                       ``window_clearance`` / ``overhang_steps`` measure the
+                       region against neighbours and layer by layer.
 * ``solve_deltas``   - bounded least squares for per-part retraction.
 """
 
@@ -1039,7 +1044,8 @@ def groove_profile(vertices, faces, center, along, outward, half_extents, step: 
     is the largest. ``ends_clear``: no ray of the end columns (``a = +/-L``)
     hits, i.e. the window spans the part along the groove.
 
-    Returns a dict with the grids (``a``, ``t``, ``u``, ``thickness``,
+    Returns a dict with the grids (``a``, ``t``, ``u``, ``u_exit`` = outward
+    coordinate where the first stretch of solid is left, ``thickness``,
     ``chord``, ``depth``), ``valid``, ``column_depth`` and
     ``column_floor_thickness`` (thickness at the column's deepest point) per
     column (NaN when invalid), ``ends_clear`` and, over valid columns,
@@ -1075,6 +1081,9 @@ def groove_profile(vertices, faces, center, along, outward, half_extents, step: 
     np.add.at(solid, ri_s[inside], np.where(rank % 2 == 1, d_s, -d_s)[inside])
     TH = np.where((count > 0) & (count % 2 == 0), solid, np.nan).reshape(AA.shape)
     U = np.where(np.isfinite(first), start - first, np.nan).reshape(AA.shape)
+    second = np.full(len(o), np.nan)                                # where the first stretch of solid is left
+    second[ri_s[rank == 1]] = d_s[rank == 1]
+    UX = np.where((count > 0) & (count % 2 == 0), start - second, np.nan).reshape(AA.shape)
     valid = np.isfinite(U).all(1)
     chord = U[:, :1] + (U[:, -1:] - U[:, :1]) * (T + W) / (2 * W)
     depth = chord - U
@@ -1085,7 +1094,7 @@ def groove_profile(vertices, faces, center, along, outward, half_extents, step: 
         cd[valid] = depth[valid][np.arange(len(deep)), deep]
         cf[valid] = TH[valid][np.arange(len(deep)), deep]
     ends_clear = bool(not np.isfinite(U[0]).any() and not np.isfinite(U[-1]).any())
-    out = {"a": A, "t": T, "u": U, "thickness": TH, "chord": chord, "depth": depth, "valid": valid,
+    out = {"a": A, "t": T, "u": U, "u_exit": UX, "thickness": TH, "chord": chord, "depth": depth, "valid": valid,
            "column_depth": cd, "column_floor_thickness": cf, "ends_clear": ends_clear,
            "depth_median": None, "depth_min": None, "depth_max": None, "thickness_min": None,
            "thickness_floor_median": None}
@@ -1158,6 +1167,345 @@ def groove_fill(vertices, faces, center, along, outward, half_extents, depth: fl
             "depth_before": {"median": float(np.median(cd)), "min": float(cd.min()), "max": float(cd.max())},
             "thickness_min_before": pr["thickness_min"], "depth_target": float(depth)}
     return disp, info
+
+
+# --------------------------------------------------------------------------
+# local outward thickening (same window and frame as the groove re-profile)
+# --------------------------------------------------------------------------
+
+FRONT_SLOPE = float(np.tan(np.radians(60.0)))  # a profile ray hits the part's front where |grad u| <= tan 60 deg
+
+
+def front_rays(profile: dict, inner: float | None = None) -> np.ndarray:
+    """Mask of the ``groove_profile`` rays that hit the part's front: the ray
+    and its four grid neighbours hit (in front of ``inner``, the window's inner
+    face ``-D``, when given: material behind it is not the front), and the
+    outward coordinate of the hit changes by at most ``FRONT_SLOPE`` per unit
+    along and across (the surface faces outward within 60 degrees). Rays along
+    a side wall or a rounded edge seen at a grazing angle are not front rays."""
+    U = profile["u"]
+    if inner is not None:
+        U = np.where(U >= inner, U, np.nan)
+    out = np.zeros(U.shape, bool)
+    if min(U.shape) < 3:
+        return out
+    da = profile["a"][1] - profile["a"][0]
+    dt = profile["t"][1] - profile["t"][0]
+    ga = (U[2:, 1:-1] - U[:-2, 1:-1]) / (2 * da)
+    gt = (U[1:-1, 2:] - U[1:-1, :-2]) / (2 * dt)
+    with np.errstate(invalid="ignore"):
+        out[1:-1, 1:-1] = np.isfinite(ga) & np.isfinite(gt) & (np.hypot(ga, gt) <= FRONT_SLOPE)
+    return out
+
+
+def window_region(vertices, center, along, outward, half_extents) -> np.ndarray:
+    """Mask of the points in the window's footprint (``|a| <= L``, ``|t| <=
+    W``) in front of its inner face (``u >= -D``), with no outer bound: the
+    region a thickening moves, before or after it moved."""
+    a, t, u = _groove_coords(vertices, center, along, outward)
+    L, W, D = (float(x) for x in half_extents)
+    return (np.abs(a) <= L) & (np.abs(t) <= W) & (u >= -D)
+
+
+def thicken_fill(vertices, faces, center, along, outward, half_extents, amount: float, blend: float, step: float):
+    """Displacement along ``e_out`` (per vertex, mesh units, >= 0) that makes a
+    part ``amount`` thicker on its visible side inside the window (see
+    ``groove_window``): material is added in front, nothing behind the inner
+    face moves.
+
+    Along the window the amount ramps in with a smoothstep from 0 at its start
+    (``a = -L``) to the full ``amount`` at ``a = -L + blend``, and stays full to
+    its far end (``a = +L``), which must lie beyond the part, as must its sides
+    (``|t| = W``): the full amount ends with the part, across its whole width.
+    Across the outward axis, with ``u_s`` = the deepest front point of the part
+    in the window (lowest ``u`` over the ``front_rays`` of ``groove_profile``),
+    a point at ``u`` in the window's footprint moves by
+
+    * the ramp's value at its ``a``, in front of ``u_s`` (the front keeps its
+      section and is translated),
+    * that times ``(u + D) / (u_s + D)`` between the window's inner face
+      ``u = -D`` and ``u_s`` (the side walls stretch),
+    * 0 behind the inner face.
+
+    The motion is monotone in ``u`` and a smooth factor along ``a``, so it does
+    not fold the surface.
+
+    ValueError when: ``amount`` <= 0, ``blend`` <= 0 or longer than the
+    window (``2 L``), the part sticks out through the window's outer face, it
+    continues past the window's far end or reaches its sides in front of the
+    inner face (material behind the inner face is ignored: it stays), no ray
+    hits the part's front in front of the inner face, or the part's back face
+    lies in front of the inner face (a front ray leaves the part before
+    reaching it: the back would move). Returns (displacement, info)."""
+    v = np.asarray(vertices, float)
+    L, W, D = (float(x) for x in half_extents)
+    if isinstance(amount, bool) or not np.isfinite(amount) or amount <= 0:
+        raise ValueError(f"amount must be positive, got {amount!r}")
+    if isinstance(blend, bool) or not np.isfinite(blend) or not 0 < blend <= 2 * L:
+        raise ValueError(f"blend must be in (0, {2 * L:g}] (the window's length along), got {blend!r}")
+    a, t, u = _groove_coords(v, center, along, outward)
+    foot = (np.abs(a) <= L) & (np.abs(t) <= W)
+    if (u[foot] > D).any():
+        raise ValueError(f"the part sticks out through the window's outer face (u up to {u[foot].max():.4f} > {D:g})")
+    pr = groove_profile(v, faces, center, along, outward, half_extents, step)
+    U = np.where(pr["u"] >= -D, pr["u"], np.nan)  # the part in front of the inner face; what lies behind stays
+    if np.isfinite(U[-1]).any():
+        raise ValueError(f"the part continues past the window's far end (a = +{L:g}); the full amount must end with "
+                         "the part")
+    if np.isfinite(U[:, 0]).any() or np.isfinite(U[:, -1]).any():
+        raise ValueError(f"the part reaches the window's sides (|t| = {W:g}); the window must span the part across")
+    fr = front_rays(pr, -D)
+    if not fr.any():
+        raise ValueError("no ray hits the part's front in front of the window's inner face")
+    us = float(U[fr].min())
+    if us + D <= 1e-9 * (L + W + D):
+        raise ValueError(f"the part's front lies on the window's inner face (u = {-D:g})")
+    ux = pr["u_exit"][fr]
+    if not np.isfinite(ux).all() or (ux >= -D).any():
+        raise ValueError(f"the part's back face lies in front of the window's inner face (u = {-D:g}): it would move")
+    sel = foot & (u >= -D)
+    g = amount * smoothstep((a[sel] + L) / blend) * np.clip((u[sel] + D) / (us + D), 0.0, 1.0)
+    disp = np.zeros(len(v))
+    disp[sel] = g
+    info = {"moved": int((disp > 0).sum()), "fill_max": float(disp.max(initial=0.0)), "stretch_from": us,
+            "full_from": -L + blend, "front_rays": int(fr.sum()), "amount": float(amount)}
+    return disp, info
+
+
+def _sample_faces(vertices, faces, spacing: float, seed: int = 0) -> np.ndarray:
+    """Vertices, centroids and area-uniform samples (about one per
+    ``spacing``^2, seed fixed) of the given faces."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    tri = v[f]
+    area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    rng = np.random.default_rng(seed)
+    n = int(min(2_000_000, area.sum() / spacing**2))
+    pts = [v[np.unique(f)], tri.mean(1)]
+    if n > 0 and area.sum() > 0:
+        fi = rng.choice(len(f), size=n, p=area / area.sum())
+        r1, r2 = rng.random(n), rng.random(n)
+        flip = r1 + r2 > 1
+        r1[flip], r2[flip] = 1 - r1[flip], 1 - r2[flip]
+        t = tri[fi]
+        pts.append(t[:, 0] + r1[:, None] * (t[:, 1] - t[:, 0]) + r2[:, None] * (t[:, 2] - t[:, 0]))
+    return np.vstack(pts)
+
+
+def closest_on_triangles(p, a, b, c) -> np.ndarray:
+    """Closest point to each ``p`` on the triangle (``a``, ``b``, ``c``) of the
+    same row (all n x 3); exact (Voronoi regions of the vertices, edges and
+    face)."""
+    ab, ac, ap = b - a, c - a, p - a
+    d1, d2 = (ab * ap).sum(1), (ac * ap).sum(1)
+    bp = p - b
+    d3, d4 = (ab * bp).sum(1), (ac * bp).sum(1)
+    cp_ = p - c
+    d5, d6 = (ab * cp_).sum(1), (ac * cp_).sum(1)
+    va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        den = va + vb + vc
+        v_in, w_in = vb / den, vc / den
+        t_ab = d1 / (d1 - d3)
+        t_ac = d2 / (d2 - d6)
+        t_bc = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+    out = a + v_in[:, None] * ab + w_in[:, None] * ac                                   # inside the face
+    rules = [((vc <= 0) & (d1 >= 0) & (d3 <= 0), a + t_ab[:, None] * ab),             # edge ab
+             ((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + t_ac[:, None] * ac),             # edge ac
+             ((va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0), b + t_bc[:, None] * (c - b)),  # edge bc
+             ((d6 >= 0) & (d5 <= d6), c), ((d3 >= 0) & (d4 <= d3), b), ((d1 <= 0) & (d2 <= 0), a)]
+    for m, q in rules:  # later rules win: vertex regions over edge regions over the face
+        out = np.where(m[:, None], q, out)
+    return out
+
+
+def winding_number(vertices, faces, pts) -> np.ndarray:
+    """Generalised winding number of each point with respect to the mesh (sum
+    of the signed solid angles of the triangles / 4 pi, Van Oosterom and
+    Strackee): about 1 inside a closed outward mesh, 0 outside, whatever the
+    triangulation (no ray, so no grazing hits). Sign follows the orientation."""
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    tri = v[f]
+    out = np.zeros(len(pts))
+    step = max(1, 4_000_000 // max(len(f), 1))
+    for s0 in range(0, len(pts), step):
+        p = np.asarray(pts[s0:s0 + step], float)
+        a, b, c = (tri[None, :, k] - p[:, None, :] for k in range(3))
+        la, lb, lc = (np.linalg.norm(x, axis=2) for x in (a, b, c))
+        num = np.einsum("pfi,pfi->pf", a, np.cross(b, c))
+        den = la * lb * lc + np.einsum("pfi,pfi->pf", a, b) * lc + np.einsum("pfi,pfi->pf", a, c) * lb \
+            + np.einsum("pfi,pfi->pf", b, c) * la
+        out[s0:s0 + step] = 2 * np.arctan2(num, den).sum(1) / (4 * np.pi)
+    return out
+
+
+WINDING_SAMPLES = 64    # samples nearest a neighbour tested for being inside it (window_clearance)
+
+
+def segment_distances(p0, p1, q0, q1) -> np.ndarray:
+    """Distance between segments p0-p1 and q0-q1, row by row (n x 3 each);
+    closest points as in Ericson, Real-Time Collision Detection, 5.1.9."""
+    d1, d2, r = p1 - p0, q1 - q0, p0 - q0
+    a = np.einsum("ij,ij->i", d1, d1)
+    e = np.einsum("ij,ij->i", d2, d2)
+    f = np.einsum("ij,ij->i", d2, r)
+    c = np.einsum("ij,ij->i", d1, r)
+    b = np.einsum("ij,ij->i", d1, d2)
+    eps = 1e-30
+    den = a * e - b * b
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = np.where(den > eps * np.maximum(a * e, eps), np.clip((b * f - c * e) / den, 0, 1), 0.0)
+        s = np.where(a <= eps, 0.0, s)
+        t = np.where(e <= eps, 0.0, (b * s + f) / np.where(e <= eps, 1.0, e))
+        s = np.where(t < 0, np.where(a <= eps, 0.0, np.clip(-c / np.where(a <= eps, 1.0, a), 0, 1)), s)
+        s = np.where(t > 1, np.where(a <= eps, 0.0, np.clip((b - c) / np.where(a <= eps, 1.0, a), 0, 1)), s)
+    t = np.clip(t, 0, 1)
+    return np.linalg.norm((p0 + d1 * s[:, None]) - (q0 + d2 * t[:, None]), axis=1)
+
+
+def triangle_distances(A, B) -> np.ndarray:
+    """Distance between triangles A[i] and B[i] (n x 3 x 3 each) that do not
+    cross: the smallest of the six vertex-triangle and nine edge-edge
+    distances (0 is not detected for crossing triangles; see window_clearance)."""
+    A, B = np.asarray(A, float), np.asarray(B, float)
+    d = np.full(len(A), np.inf)
+    for i in range(3):
+        d = np.minimum(d, np.linalg.norm(A[:, i] - closest_on_triangles(A[:, i], B[:, 0], B[:, 1], B[:, 2]), axis=1))
+        d = np.minimum(d, np.linalg.norm(B[:, i] - closest_on_triangles(B[:, i], A[:, 0], A[:, 1], A[:, 2]), axis=1))
+    for i in range(3):
+        for j in range(3):
+            d = np.minimum(d, segment_distances(A[:, i], A[:, (i + 1) % 3], B[:, j], B[:, (j + 1) % 3]))
+    return d
+
+
+def window_clearance(vertices, faces, center, along, outward, half_extents, others: dict, spacing: float) -> dict:
+    """Signed smallest distance from the part's surface in the window region
+    (faces with a vertex in ``window_region``) to each mesh of ``others``
+    ({name: (vertices, faces)}, closed meshes), exact: the smallest
+    triangle-to-triangle distance (``triangle_distances``) over every pair
+    that can be closer than an upper bound (the nearest vertex pair), pairs
+    pruned by centroid distance minus both triangles' radii. The
+    ``WINDING_SAMPLES`` points of the region (its vertices, centroids and
+    samples every ``spacing``) nearest the neighbour are tested for being
+    inside it (``winding_number`` > 0.5, the neighbour oriented outward by its
+    signed volume): if any is, the parts intersect and the result is negative,
+    minus the largest of their distances to the neighbour's vertices. Units of
+    the meshes. Returns {name: distance}."""
+    from scipy.spatial import cKDTree
+
+    v = np.asarray(vertices, float)
+    f = np.asarray(faces)
+    reg = window_region(v, center, along, outward, half_extents)
+    ff = f[reg[f].any(1)]
+    if not len(ff):
+        raise ValueError("no surface of the part in the window")
+    ta = v[ff]
+    ca = ta.mean(1)
+    ra = np.linalg.norm(ta - ca[:, None, :], axis=2).max(1)
+    rv = np.unique(ff)
+    pts = np.vstack([v[rv], ca, _sample_faces(v, ff, spacing)])
+    out = {}
+    for name, (ov, of) in others.items():
+        ov, of = np.asarray(ov, float), np.asarray(of)
+        vol = np.einsum("ij,ij->i", ov[of[:, 0]], np.cross(ov[of[:, 1]], ov[of[:, 2]])).sum()
+        of = of if vol >= 0 else of[:, ::-1]
+        dv, _ = cKDTree(ov).query(pts)
+        test = np.argsort(dv, kind="stable")[:WINDING_SAMPLES]
+        inside = winding_number(ov, of, pts[test]) > 0.5
+        if inside.any():
+            out[name] = -float(dv[test][inside].max())
+            continue
+        G = float(dv.min())                         # upper bound: a vertex pair
+        tb = ov[of]
+        cb = tb.mean(1)
+        rb = np.linalg.norm(tb - cb[:, None, :], axis=2).max(1)
+        best = G
+        cls = np.floor(np.log2(np.maximum(rb, 1e-300))).astype(int)
+        tree_a = cKDTree(ca)
+        for c in np.unique(cls):
+            fc = np.flatnonzero(cls == c)
+            lists = cKDTree(cb[fc]).query_ball_tree(tree_a, best + float(rb[fc].max()) + float(ra.max()))
+            cnt = np.fromiter((len(x) for x in lists), int, count=len(fc))
+            if not cnt.sum():
+                continue
+            jb = np.repeat(fc, cnt)
+            ia = np.fromiter((i for x in lists for i in x), int, count=int(cnt.sum()))
+            keep = np.linalg.norm(ca[ia] - cb[jb], axis=1) <= best + ra[ia] + rb[jb]
+            ia, jb = ia[keep], jb[keep]
+            for s0 in range(0, len(ia), 200_000):
+                best = min(best, float(triangle_distances(ta[ia[s0:s0 + 200_000]], tb[jb[s0:s0 + 200_000]]).min()))
+        out[name] = best
+    return out
+
+
+OVERHANG_REACH = 0.5  # mesh units searched across for the layer below (overhang_steps); a step is at most this
+
+
+def overhang_steps(vertices, faces, center, along, outward, half_extents, heights, step: float) -> dict:
+    """Outward overhang from layer to layer of the part in the window region,
+    in print pose (``+z`` up; the window given in that pose).
+
+    At each height of ``heights`` (ascending; the slicing planes) rays are
+    cast horizontally against the window's outward axis projected on the
+    horizontal plane (``e_h``), every ``step`` across (``e_s``), from beyond the
+    part; the first hit counts if it lies in ``window_region``. Each layer's
+    front outline is the points (across, outward) of its hits, the solid lying
+    behind them. A point of a layer overhangs by its distance to the solid of
+    the layer below: 0 when it does not stand out beyond the layer below at its
+    position, else the smallest distance to that layer's outline nearby (within
+    ``OVERHANG_REACH``, which caps the value; a layer below with no hit in the
+    region is the region's edge and is skipped); so a layer that grows sideways
+    near a rounded edge counts its sideways growth, not the depth of the edge.
+    Returns ``step_max`` (the largest, 0 if none; units of the mesh),
+    ``at_height`` (the upper layer of that step) and ``pairs`` (points of a
+    layer with a layer below in reach). ValueError if the outward axis is
+    vertical."""
+    v = np.asarray(vertices, float)
+    c, ea, et, eo = groove_frame(center, along, outward)
+    L, W, D = (float(x) for x in half_extents)
+    eh = np.array([eo[0], eo[1], 0.0])
+    if np.linalg.norm(eh) < 1e-6:
+        raise ValueError("the outward axis is vertical in print pose")
+    eh /= np.linalg.norm(eh)
+    es = np.cross([0.0, 0.0, 1.0], eh)
+    corners = np.array([c + i * L * ea + j * W * et + k * D * eo for i in (-1, 1) for j in (-1, 1) for k in (-1, 1)])
+    S = np.arange((corners @ es).min(), (corners @ es).max() + step / 2, step)
+    start = max(float((corners @ eh).max()), float((v @ eh).max())) + step
+    H = np.asarray(heights, float)
+    HH, SS = np.meshgrid(H, S, indexing="ij")
+    o = HH.reshape(-1, 1) * np.array([0, 0, 1.0]) + SS.reshape(-1, 1) * es + start * eh
+    d = np.tile(-eh, (len(o), 1))
+    m = _ray_mesh(v, faces)
+    loc, ri, _ = m.ray.intersects_location(o, d, multiple_hits=True)
+    dist = np.einsum("ij,ij->i", loc - o[ri], d[ri])
+    first = np.full(len(o), np.inf)
+    np.minimum.at(first, ri, dist)
+    hit = np.flatnonzero(np.isfinite(first))
+    p = o[hit] + first[hit, None] * d[hit]
+    inreg = window_region(p, center, along, outward, half_extents)
+    U = np.full(len(o), np.nan)
+    U[hit[inreg]] = p[inreg] @ eh
+    U = U.reshape(HH.shape)
+    up, lo = U[1:], U[:-1]
+    best = np.full(up.shape, np.inf)
+    K = int(np.ceil(OVERHANG_REACH / step))
+    for sh in range(-K, K + 1):
+        below = np.full(lo.shape, np.nan)
+        if sh >= 0:
+            below[:, :lo.shape[1] - sh] = lo[:, sh:]
+        else:
+            below[:, -sh:] = lo[:, :sh]
+        with np.errstate(invalid="ignore"):
+            dd = np.hypot(sh * step, np.maximum(0.0, up - below))
+        best = np.fmin(best, np.where(np.isfinite(below), dd, np.inf))
+    rows = np.isfinite(lo).any(1)[:, None]  # a layer below with no hit in the region at all: the region's edge
+    best = np.where(np.isinf(best), OVERHANG_REACH, best)  # nothing below within reach: at least the reach
+    ok = np.isfinite(up) & rows
+    if not ok.any():
+        return {"step_max": 0.0, "at_height": None, "pairs": 0}
+    i, j = np.unravel_index(np.argmax(np.where(ok, best, -np.inf)), best.shape)
+    return {"step_max": float(best[i, j]), "at_height": float(H[i + 1]), "pairs": int(ok.sum())}
 
 
 # --------------------------------------------------------------------------

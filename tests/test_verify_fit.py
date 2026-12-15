@@ -251,3 +251,99 @@ def test_groove_displacement_against_the_retraction_alone(strap):
     back = np.flatnonzero((v[:, 1] == 0) & (np.abs(v[:, 2]) < 0.5) & (np.abs(v[:, 0]) < 1.0))
     moved[back[0]] += [0.0, 0.002, 0.0]                # a back-face vertex behind the window
     assert V.groove_displacement(z, v, f, moved, 0.01, k, fit, [], pose)["back_disp_max"] == pytest.approx(0.002)
+
+
+# ------------------------------------------------------------------ local outward thickening
+
+
+def _slab():
+    m = trimesh.creation.box(extents=(6.0, 1.7, 4.0))
+    for _ in range(3):
+        m = m.subdivide()
+    v, f = np.asarray(m.vertices, float), np.asarray(m.faces)
+    v[:, 1] -= 0.85
+    return v, f
+
+
+def _thicken_zone(amount=0.5):
+    return {"part": "B", "kind": "reprofile", "center": [1.2, -1.25, 0.0],
+            "params": {"mode": "thicken", "joint": "B thicken", "along": [1.0, 0, 0], "outward": [0, -1.0, 0],
+                       "half_extents_orig": [2.2, 2.3, 0.95], "amount_final": amount, "blend_final": 1.5,
+                       "min_clearance": {"N": 0.3}, "max_overhang_step": 0.11, "fill_bound_final": amount}}
+
+
+def test_thicken_measure_counts_the_added_thickness_against_the_retraction_alone():
+    # a part retracted (both faces moved in by delta) and thickened: measured against the retraction alone the
+    # added thickness is the amount; against the scaled source it would lose 2 x delta
+    import fit_apply as FAp
+    import meshops as MO
+
+    v, f = _slab()
+    z = _thicken_zone(amount=0.5)
+    z["params"]["max_disp_final"] = 0.54
+    zr = FAp.zones_raw([z], np.eye(4))
+    pol = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    ref, _ = FAp.apply_part(v, f, 0.02, 1.0, pol, [])
+    out, _ = FAp.apply_part(v, f, 0.02, 1.0, pol, zr)
+    g = V.thicken_measure(z, 1.0, v, f, out, f, {}, {}, ref_v=ref)
+    assert g["added"] == pytest.approx(0.5, abs=1e-3)
+    assert g["added_max"] == pytest.approx(0.5, abs=2e-3)
+    # the first full column lies on a facet between a vertex on the ramp (x 0) and one at the full amount (x 0.75)
+    assert 0.45 < g["added_min"] < 0.5
+    src = V.thicken_measure(z, 1.0, v, f, out, f, {}, {})
+    assert src["added"] == pytest.approx(0.5 - 2 * 0.02, abs=2e-3)
+
+
+def test_thicken_measure_added_thickness_and_clearances():
+    import meshops as MO
+
+    v, f = _slab()
+    z = _thicken_zone()
+    p = z["params"]
+    disp, _ = MO.thicken_fill(v, f, z["center"], p["along"], p["outward"], p["half_extents_orig"], 0.5, 1.5, 0.02)
+    out = v + disp[:, None] * np.array([0, -1.0, 0])
+    cube = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    nb = np.asarray(cube.vertices) + [1.5, -1.7 - 0.9 - 0.5, 0.0]
+    s = 0.5                                       # the zone is in original mm; the measured meshes are final
+    g = V.thicken_measure(z, s, v * s, f, out * s, f, {"N": (nb * s, cube.faces)}, {"N": (nb * s, cube.faces)})
+    assert g["part"] == "B" and g["joint"] == "B thicken" and g["amount"] == 0.5
+    # thickness added along the outward axis where the full amount applies: 0.5 final mm (the zone's amount is
+    # final mm; this mesh was thickened by 0.5 original mm = 0.25 final, so the measure says 0.25)
+    assert g["added"] == pytest.approx(0.25, abs=1e-4)
+    assert g["added_min"] == pytest.approx(0.25, abs=1e-4) and g["added_max"] == pytest.approx(0.25, abs=1e-4)
+    assert g["columns"] > 100
+    assert g["clearance_before"]["N"] == pytest.approx(0.45, abs=1e-4)
+    assert g["clearance"]["N"] == pytest.approx(0.2, abs=1e-4)
+    assert g["min_clearance"] == {"N": 0.3}
+    # material behind the inner face (a plate wider and longer than the window) does not count as front
+    pl = trimesh.creation.box(extents=(9.0, 1.0, 7.0))
+    pv = np.asarray(pl.vertices) + [0.0, 1.0, 0.0]
+    both = lambda a: (np.vstack([a, pv]) * s, np.vstack([f, np.asarray(pl.faces) + len(a)]))  # noqa: E731
+    g2 = V.thicken_measure(z, s, *both(v), *both(out), {}, {})
+    assert g2["added"] == pytest.approx(0.25, abs=1e-4) and g2["added_min"] == pytest.approx(0.25, abs=1e-4)
+
+
+def test_window_displacement_counts_the_part_s_other_window_zones():
+    # a part with a thicken zone and another window zone: the reference for one zone is the retraction plus the
+    # other zone, so neither zone counts as movement outside the other
+    import fit_apply as FAp
+    import fit_plan as FP
+    import meshops as MO
+
+    v, f = _slab()
+    asm = {"B": trimesh.Trimesh(v, f, process=False)}
+    t = FP.thicken_zones([{"part": "B", "center_orig": [1.2, -1.25, 0.0], "along": [1.0, 0, 0],
+                           "outward": [0, -1.0, 0], "half_extents_orig": [2.2, 2.3, 0.95], "amount": 0.5,
+                           "blend": 1.5, "min_clearance": {}, "max_overhang_step": 0.11}], asm, 1.0, {"B": 1.0},
+                         {"B": 0.01})[0]
+    t2 = FP.thicken_zones([{"part": "B", "center_orig": [-2.0, -1.25, 0.0], "along": [-1.0, 0, 0],
+                            "outward": [0, -1.0, 0], "half_extents_orig": [1.4, 2.3, 0.95], "amount": 0.2,
+                            "blend": 0.5, "min_clearance": {}, "max_overhang_step": 0.11}], asm, 1.0, {"B": 1.0},
+                          {"B": 0.01})[0]
+    t2["params"]["joint"] = "B thicken 2"
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    out, _ = FAp.apply_part(v, f, 0.01, 1.0, fit, FAp.zones_raw([t, t2], np.eye(4)))
+    d = V.groove_displacement(t, v, f, out, 0.01, 1.0, fit, FAp.zones_raw([t2], np.eye(4)), np.eye(4))
+    assert d["outside_disp_max"] == 0.0 and d["back_disp_max"] == 0.0
+    assert d["fill_disp_max"] == pytest.approx(0.5, abs=0.011)
+    assert MO.groove_window(v, t["center"], [1.0, 0, 0], [0, -1.0, 0], [2.2, 2.3, 0.95]).any()

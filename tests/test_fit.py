@@ -946,3 +946,325 @@ def test_apply_part_reprofile_limit_without_zones_is_the_socket_limit(strap):
     v, f = strap()
     _, st = FAp.apply_part(v, f, 0.01, 1.0, {"thin_guard": 0.22, "thin_ramp": 0.05}, [])
     assert st["limit_reprofile"] == FP.REPROFILE_MAX_DISP
+
+
+# ------------------------------------------------------------------ local outward thickening
+
+# A slab 6 x 1.7 x 4 (x along, y outward through the front at y = -1.7, z across), back face y = 0, side walls
+# subdivided so that they carry vertices between the back and the front. The window covers x -1.0 .. 3.4 (past
+# the slab's end at x = 3, which the full amount reaches), z -2.3 .. 2.3 (the whole width) and y -2.2 .. -0.3
+# (inner face 0.3 in front of the back face); the ramp runs from x = -1.0 (0) to x = 0.5 (full).
+THICK = dict(center=[1.2, -1.25, 0.0], along=[1.0, 0, 0], outward=[0, -1.0, 0], half_extents=[2.2, 2.3, 0.95])
+
+
+def slab(subdiv=3):
+    v, f = box((6.0, 1.7, 4.0), subdiv=subdiv)
+    v[:, 1] -= 0.85
+    return v, f
+
+
+def ramp(x, amount=0.5, blend=1.5):
+    return amount * MO.smoothstep((x - 1.2 + 2.2) / blend)
+
+
+def test_thicken_fill_moves_the_front_by_the_amount_and_stretches_the_walls():
+    v, f = slab()
+    disp, info = MO.thicken_fill(v, f, amount=0.5, blend=1.5, step=0.02, **THICK)
+    win = MO.groove_window(v, **THICK)
+    assert not disp[~win].any()                                  # nothing outside the window moves
+    assert not disp[v[:, 1] > -0.3].any()                        # nothing behind the inner face (the back face)
+    assert (disp >= 0).all()
+    front = v[:, 1] == -1.7
+    assert np.allclose(disp[front & win], ramp(v[front & win, 0]), atol=1e-12)   # the front: the ramp along x
+    assert np.allclose(disp[front & (v[:, 0] >= 0.5)], 0.5)                      # full amount past the blend
+    # side-wall vertices between the inner face (u = -0.95) and the front (u = 0.45) stretch linearly
+    wall = win & ~front & (v[:, 1] < -0.3)
+    assert wall.any()
+    u = -(v[wall, 1] + 1.25)
+    assert np.allclose(disp[wall], ramp(v[wall, 0]) * (u + 0.95) / (0.45 + 0.95), atol=1e-12)
+    v1 = v + disp[:, None] * OUT
+    assert MO.flipped_faces(v, v1, f).sum() == 0 and MO.new_crossings(v, v1, f) == set()
+    assert info["fill_max"] == pytest.approx(0.5) and info["moved"] == int((disp > 0).sum())
+    assert info["stretch_from"] == pytest.approx(0.45, abs=1e-6)       # u of the deepest front-facing point
+    assert info["full_from"] == pytest.approx(-2.2 + 1.5)               # a from which the full amount applies
+
+
+def test_thicken_fill_keeps_a_rounded_front_by_translating_it():
+    # a tilted front (u 0.25 .. 0.65 across the width): every front vertex moves by the full amount, so the
+    # section keeps its shape; only the walls behind the deepest front point stretch
+    v, f = slab()
+    front = v[:, 1] == -1.7
+    v[front, 1] -= 0.1 * v[front, 2]                              # front y = -1.7 - 0.1 z
+    disp, info = MO.thicken_fill(v, f, amount=0.5, blend=1.5, step=0.02, **THICK)
+    win = MO.groove_window(v, **THICK)
+    inner = front & win & (np.abs(v[:, 2]) < 1.9)
+    assert np.allclose(disp[inner], ramp(v[inner, 0]), atol=1e-12)
+    # the edge of the front lies just behind the deepest front ray (rays reach 0.02 from the edge): within 1 %
+    assert np.allclose(disp[front & win], ramp(v[front & win, 0]), rtol=0.01)
+    assert info["stretch_from"] == pytest.approx(0.45 - 0.2, abs=0.005)
+
+
+def test_thicken_fill_ignores_the_part_behind_the_inner_face():
+    # a plate behind the slab, wider than the window and longer than it: the window's sides and far end are only
+    # checked in front of its inner face, and the plate does not move
+    v, f = slab()
+    pv, pf = box((9.0, 1.0, 7.0))
+    pv = pv + [0.0, 1.0, 0.0]                                       # y 0.5 .. 1.5, behind the back face
+    vv, ff = np.vstack([v, pv]), np.vstack([f, pf + len(v)])
+    disp, info = MO.thicken_fill(vv, ff, amount=0.5, blend=1.5, step=0.02, **THICK)
+    ref, _ = MO.thicken_fill(v, f, amount=0.5, blend=1.5, step=0.02, **THICK)
+    assert np.array_equal(disp[:len(v)], ref) and not disp[len(v):].any()
+    assert info["stretch_from"] == pytest.approx(0.45, abs=1e-6)
+
+
+@pytest.mark.parametrize("change, kw, match", [
+    (dict(center=[1.2, -0.6, 0.0]), {}, "outer face"),                           # the front sticks out of the window
+    (dict(center=[0.0, -1.25, 0.0]), {}, "far end"),                             # the part continues past a = +L
+    (dict(half_extents=[2.2, 1.5, 0.95]), {}, "sides"),                          # the window does not span the width
+    (dict(center=[1.2, -1.0, 0.0], half_extents=[2.2, 2.3, 1.2]), {}, "back face"),  # inner face behind the back
+    ({}, dict(blend=0.0), "blend"),
+    ({}, dict(blend=4.5), "blend"),                                              # longer than the window
+    ({}, dict(amount=0.0), "amount"),
+])
+def test_thicken_fill_fails_loudly(change, kw, match):
+    v, f = slab()
+    args = dict(amount=0.5, blend=1.5, step=0.02) | kw
+    with pytest.raises(ValueError, match=match):
+        MO.thicken_fill(v, f, **args, **(THICK | change))
+
+
+def test_window_clearance_signed_minimum_to_each_neighbour():
+    v, f = slab()
+    nb_v, nb_f = box((1.0, 1.0, 1.0))
+    nb_v = nb_v + [1.5, -1.7 - 0.9 - 0.5, 0.0]                    # a cube 0.9 in front of the slab's face
+    inside_v = nb_v + [0.0, 0.0, 0.0]
+    inside_v[:, 1] += 0.9 + 0.3                                    # the same cube sunk 0.3 into the slab
+    far_v = nb_v + [20.0, 0, 0]
+    got = MO.window_clearance(v, f, others={"near": (nb_v, nb_f), "in": (inside_v, nb_f), "far": (far_v, nb_f)},
+                              spacing=0.02, **THICK)
+    assert got["near"] == pytest.approx(0.9, abs=1e-6)
+    assert got["in"] < 0                                           # the surfaces cross: negative
+    assert got["far"] > 15.0
+
+
+def test_window_clearance_is_exact_whatever_the_sampling():
+    # a cube turned 45 deg about z whose vertical edge stands 0.3 in front of the slab's face, off every vertex
+    # and centroid of the face's triangles: the clearance is the exact 0.3 even with a coarse spacing
+    v, f = slab()
+    nb_v, nb_f = box((1.0, 1.0, 1.0))
+    rot = trimesh.transformations.rotation_matrix(np.pi / 4, [0, 0, 1.0])[:3, :3]
+    nb_v = nb_v @ rot.T
+    nb_v = nb_v + [1.33, -1.7 - 0.3 - np.sqrt(0.5), 0.27]
+    for spacing in (0.02, 0.5, 2.0):
+        got = MO.window_clearance(v, f, others={"edge": (nb_v, nb_f)}, spacing=spacing, **THICK)
+        assert got["edge"] == pytest.approx(0.3, abs=1e-9)
+
+
+def test_segment_distances_and_triangle_pairs():
+    p0, p1 = np.array([[0.0, 0, 0], [0, 0, 0]]), np.array([[1.0, 0, 0], [1.0, 0, 0]])
+    q0, q1 = np.array([[0.5, 1.0, -1.0], [2.0, 1.0, 0]]), np.array([[0.5, 1.0, 1.0], [3.0, 1.0, 0]])
+    assert np.allclose(MO.segment_distances(p0, p1, q0, q1), [1.0, np.sqrt(2.0)])
+    a = np.array([[[0.0, 0, 0], [1.0, 0, 0], [0, 1.0, 0]]])
+    b = np.array([[[0.2, 0.2, 0.5], [0.3, 0.2, 2.0], [0.2, 0.3, 2.0]]])   # a vertex 0.5 above the inside
+    assert MO.triangle_distances(a, b)[0] == pytest.approx(0.5)
+    c = np.array([[[2.0, -1.0, 0.4], [2.0, 2.0, 0.4], [3.0, 0.5, 0.4]]])  # edge-to-edge, parallel planes apart
+    assert MO.triangle_distances(a, c)[0] == pytest.approx(float(np.hypot(1.0, 0.4)))  # a's vertex to c's edge
+
+
+def test_overhang_steps_of_a_thickened_front_in_print_pose():
+    # print pose = this frame, up = +z: layers 0.06 apart across the slab; with the ramp along x there is no
+    # outward step from layer to layer, with the ramp along z (up) the step is the ramp's slope times the layer
+    v, f = slab(subdiv=4)
+    heights = np.arange(-1.97, 1.98, 0.06)
+    flat = MO.overhang_steps(v, f, heights=heights, step=0.02, **THICK)
+    assert flat["step_max"] == pytest.approx(0.0, abs=1e-9) and flat["pairs"] > 100
+    up = dict(center=[0.0, -1.25, -0.25], along=[0, 0, 1.0], outward=[0, -1.0, 0], half_extents=[2.3, 3.4, 0.95])
+    disp, _ = MO.thicken_fill(v, f, amount=0.5, blend=2.0, step=0.02, **up)
+    out = v + disp[:, None] * OUT
+    st = MO.overhang_steps(out, f, heights=heights, step=0.02, **up)
+    slope = 0.5 * 1.5 / 2.0                                        # smoothstep slope at its middle
+    assert slope * 0.06 * 0.9 <= st["step_max"] <= slope * 0.06 * 1.6
+    down = dict(up, along=[0, 0, -1.0], center=[0.0, -1.25, 0.25])  # ramp growing downwards: steps go inward
+    disp, _ = MO.thicken_fill(v, f, amount=0.5, blend=2.0, step=0.02, **down)
+    st = MO.overhang_steps(v + disp[:, None] * OUT, f, heights=heights, step=0.02, **down)
+    assert st["step_max"] <= 1e-9
+
+
+def rounded_strap(widen=0.3, r=0.5, n_z=81):
+    """Strap standing on z (print pose), back face y = 0, flat front y = -1.7 with front corners rounded by ``r``,
+    half-width 2 at z = -2 growing by ``widen`` x 2 to z = 2 (the side edges lean out going up)."""
+    th = np.linspace(0, np.pi / 2, 9)
+    zs = np.linspace(-2.0, 2.0, n_z)
+    loops = []
+    for z in zs:
+        w = 2.0 * (1 + widen * (z + 2) / 4)
+        pts = [(-w, 0.0), (w, 0.0)]
+        pts += [(w - r + r * np.cos(a), -1.7 + r - r * np.sin(a)) for a in th]
+        pts += [(-w + r - r * np.sin(a), -1.7 + r - r * np.cos(a)) for a in th]
+        loops.append([(x, y, z) for x, y in pts])
+    L = np.array(loops)
+    n = L.shape[1]
+    v = L.reshape(-1, 3)
+    f = []
+    for i in range(n_z - 1):
+        for j in range(n):
+            a, b = i * n + j, i * n + (j + 1) % n
+            f += [[a, b, b + n], [a, b + n, a + n]]
+    for i, sgn in ((0, -1), (n_z - 1, 1)):
+        c = len(v)
+        v = np.vstack([v, L[i].mean(0)])
+        for j in range(n):
+            f.append([c, i * n + j, i * n + (j + 1) % n])
+    return v, np.array(f)
+
+
+def test_overhang_steps_measure_the_distance_to_the_layer_below():
+    # a strap that widens upwards with rounded front corners and a flat vertical front: the outward overhang of a
+    # layer is its sideways growth near the corners (0.3 x 2 / 4 x 0.06 = 0.009 per layer), not the depth of the
+    # rounded corner seen at the same position across
+    v, f = rounded_strap()
+    win = dict(center=[0.0, -1.25, 0.0], along=[0, 0, 1.0], outward=[0, -1.0, 0], half_extents=[2.5, 3.5, 0.95])
+    st = MO.overhang_steps(v, f, heights=np.arange(-1.97, 1.98, 0.06), step=0.005, **win)
+    assert st["step_max"] <= 0.012 and st["pairs"] > 100
+    narrow = MO.overhang_steps(*rounded_strap(widen=0.0), heights=np.arange(-1.97, 1.98, 0.06), step=0.005, **win)
+    assert narrow["step_max"] == pytest.approx(0.0, abs=1e-9)
+
+
+def thicken_decl(**kw):
+    d = {"part": "B", "center_orig": [1.2, -1.25, 0.0], "along": [1.0, 0, 0], "outward": [0, -1.0, 0],
+         "half_extents_orig": [2.2, 2.3, 0.95], "amount": 0.5, "blend": 1.5, "min_clearance": {"N": 0.3},
+         "max_overhang_step": 0.11}
+    d.update(kw)
+    return d
+
+
+def thicken_asm():
+    v, f = slab()
+    nb_v, nb_f = box((1.0, 1.0, 1.0))
+    return {"B": trimesh.Trimesh(v, f, process=False),
+            "N": trimesh.Trimesh(nb_v + [1.5, -1.7 - 0.9 - 0.5, 0.0], nb_f, process=False)}
+
+
+def test_thicken_zone_from_declaration():
+    (z,) = FP.thicken_zones([thicken_decl()], thicken_asm(), 1.0, {"B": 1.0, "N": 1.0}, {"B": 0.01, "N": 0.0})
+    assert z["part"] == "B" and z["kind"] == "reprofile" and "radius" not in z
+    p = z["params"]
+    assert p["mode"] == "thicken" and p["joint"] == "B thicken"
+    assert p["along"] == [1.0, 0.0, 0.0] and p["outward"] == [0.0, -1.0, 0.0]
+    assert p["amount_final"] == 0.5 and p["blend_final"] == 1.5 and p["max_overhang_step"] == 0.11
+    assert p["min_clearance"] == {"N": 0.3}
+    # the zone's bound: the amount itself; the window's displacement bound adds the retraction limit
+    assert p["fill_bound_final"] == 0.5 and p["max_disp_final"] == pytest.approx(0.52)
+    assert p["fill_max_final"] == pytest.approx(0.5)
+    assert p["clearance_before_final"]["N"] == pytest.approx(0.9, abs=1e-4)
+    assert p["clearance_predicted_final"]["N"] == pytest.approx(0.4, abs=1e-4)
+    # lengths of the window are original mm; amount, blend and clearances are final mm
+    p2 = FP.thicken_zones([thicken_decl(amount=0.25, blend=0.75, min_clearance={"N": 0.1})], thicken_asm(), 0.5,
+                          {"B": 1.0, "N": 1.0},
+                          {"B": 0.0, "N": 0.0})[0]["params"]
+    assert p2["clearance_before_final"]["N"] == pytest.approx(0.45, abs=1e-4)
+    assert p2["clearance_predicted_final"]["N"] == pytest.approx(0.2, abs=1e-4)
+    assert p2["fill_max_final"] == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize("decl, match", [
+    (thicken_decl(depth=1.0), "unknown key"),
+    ({k: v for k, v in thicken_decl().items() if k != "blend"}, "missing"),
+    (thicken_decl(part="C"), "no assembled pose"),
+    (thicken_decl(along=[0, 1.0, 0]), "parallel"),
+    (thicken_decl(amount=0.0), "amount must be a positive"),
+    (thicken_decl(amount="0.5"), "amount must be a positive"),
+    (thicken_decl(blend=-1.0), "blend must be a positive"),
+    (thicken_decl(max_overhang_step=0), "max_overhang_step must be a positive"),
+    (thicken_decl(min_clearance={"X": 0.1}), "no assembled pose"),
+    (thicken_decl(min_clearance={"B": 0.1}), "itself"),
+    (thicken_decl(min_clearance={"N": -0.1}), "min_clearance"),
+    (thicken_decl(min_clearance=[0.1]), "min_clearance"),
+    (thicken_decl(half_extents_orig=[2.2, 1.5, 0.95]), "sides"),
+    (thicken_decl(amount=1.0), "intersects N"),                   # the front would pass through the cube
+])
+def test_thicken_zone_rejects(decl, match):
+    with pytest.raises(SystemExit) as ex:
+        FP.thicken_zones([decl], thicken_asm(), 1.0, {"B": 1.0, "N": 1.0}, {"B": 0.0, "N": 0.0})
+    msg = str(ex.value.code)
+    assert msg.startswith("fit_plan: ") and "\n" not in msg
+    assert __import__("re").search(match, msg), msg
+
+
+def test_thicken_zone_leaves_the_minimum_clearance_to_the_final_check():
+    # the scaled source comes before the retraction, so its clearances are not the final ones: the plan predicts
+    # (0.9 -> 0.4 here, below the declared 0.45) and refuses only an intersection; fit_apply.thicken_clearance
+    # decides the minimum on the final geometry
+    (z,) = FP.thicken_zones([thicken_decl(min_clearance={"N": 0.45})], thicken_asm(), 1.0, {"B": 1.0, "N": 1.0},
+                            {"B": 0.0, "N": 0.0})
+    p = z["params"]
+    assert p["clearance_before_final"]["N"] == pytest.approx(0.9, abs=1e-4)
+    assert p["clearance_predicted_final"]["N"] == pytest.approx(0.4, abs=1e-4)
+
+
+def test_final_thicken_clearance_measures_and_refuses():
+    import fit_apply as FAp
+
+    asm = thicken_asm()
+    (z,) = FP.thicken_zones([thicken_decl()], asm, 1.0, {"B": 1.0, "N": 1.0}, {"B": 0.0, "N": 0.0})
+    v, f = asm["B"].vertices, asm["B"].faces
+    zr = FAp.zones_raw([z], np.eye(4))
+    out, _ = FAp.apply_part(v, f, 0.0, 1.0, {"thin_guard": 0.22, "thin_ramp": 0.05}, zr)
+    nb = {"N": (asm["N"].vertices, asm["N"].faces)}
+    got = FAp.thicken_clearance(z, 1.0, out, f, nb)
+    assert got["N"] == pytest.approx(0.4, abs=1e-4)
+    # the neighbour moved 0.15 towards the part: 0.25 left, below the declared 0.3
+    near = {"N": (asm["N"].vertices + [0.0, 0.15, 0.0], asm["N"].faces)}
+    with pytest.raises(SystemExit, match=r"N.*0\.25.*below its declared minimum clearance 0\.3"):
+        FAp.thicken_clearance(z, 1.0, out, f, near)
+    into = {"N": (asm["N"].vertices + [0.0, 0.6, 0.0], asm["N"].faces)}
+    with pytest.raises(SystemExit, match="intersects N"):
+        FAp.thicken_clearance(z, 1.0, out, f, into)
+
+
+def test_apply_part_thicken_adds_to_the_retraction_and_nothing_else():
+    import fit_apply as FAp
+
+    v, f = slab()
+    rot = trimesh.transformations.rotation_matrix(0.7, [0.3, 0.2, 1.0])
+    rot[:3, 3] = [5.0, -2.0, 1.0]
+    asm = {"B": trimesh.Trimesh(trimesh.transform_points(v, rot), f, process=False),
+           "N": trimesh.Trimesh(trimesh.transform_points(thicken_asm()["N"].vertices, rot), thicken_asm()["N"].faces,
+                                process=False)}
+    decl = thicken_decl(center_orig=trimesh.transform_points([THICK["center"]], rot)[0].tolist(),
+                        along=(rot[:3, :3] @ THICK["along"]).tolist(), outward=(rot[:3, :3] @ OUT).tolist())
+    (z,) = FP.thicken_zones([decl], asm, 1.0, {"B": 1.0, "N": 1.0}, {"B": 0.01, "N": 0.0})
+    zr = FAp.zones_raw([z], rot)
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    ref, _ = FAp.apply_part(v, f, 0.01, 1.0, fit, [])
+    out, st = FAp.apply_part(v, f, 0.01, 1.0, fit, zr)
+    win = MO.groove_window(v, **THICK)
+    assert np.array_equal(out[~win], ref[~win])                   # outside the window: the retraction alone
+    front = (v[:, 1] == -1.7) & (v[:, 0] >= 0.5)
+    assert np.allclose((out - ref)[front] @ OUT, 0.5, atol=1e-9)  # the front of the full region: the amount
+    assert st["flipped"] == 0 and st["limit_ok"]
+    assert st["limit_reprofile"] == z["params"]["max_disp_final"]
+    t = st["thicken"]["B thicken"]
+    assert t["moved"] > 0 and t["new_crossings"] == 0 and t["fill_max"] == pytest.approx(0.5)
+    assert "groove" not in st
+
+
+def test_apply_part_groove_and_thicken_on_one_part(strap):
+    import fit_apply as FAp
+
+    v, f = strap()
+    asm = {"B": trimesh.Trimesh(v, f, process=False)}
+    (g,) = FP.groove_zones([groove_decl(depth=0.5)], asm, 1.0, {"B": 1.0}, {"B": 0.01})
+    # the strap: x -3..3, front y -1.7, groove across z -0.6..0.6; thicken z 0.9..2.0 (+ margin), along +z
+    t_decl = {"part": "B", "center_orig": [0.0, -1.25, 1.75], "along": [0, 0, 1.0], "outward": [0, -1.0, 0],
+              "half_extents_orig": [0.85, 3.4, 0.95], "amount": 0.3, "blend": 0.6, "min_clearance": {},
+              "max_overhang_step": 0.11}
+    (t,) = FP.thicken_zones([t_decl], asm, 1.0, {"B": 1.0}, {"B": 0.01})
+    fit = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    out, st = FAp.apply_part(v, f, 0.01, 1.0, fit, FAp.zones_raw([g, t], np.eye(4)))
+    only_g, _ = FAp.apply_part(v, f, 0.01, 1.0, fit, FAp.zones_raw([g], np.eye(4)))
+    tw = MO.groove_window(v, t["center"], [0, 0, 1.0], [0, -1.0, 0], t["params"]["half_extents_orig"])
+    assert np.array_equal(out[~tw], only_g[~tw])                  # outside the thickened window: as the groove alone
+    assert st["flipped"] == 0 and st["limit_ok"]
+    assert st["groove"]["B groove"]["depth_after"] == pytest.approx(0.5, abs=0.005)
+    assert st["thicken"]["B thicken"]["fill_max"] == pytest.approx(0.3)

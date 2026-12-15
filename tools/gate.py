@@ -64,6 +64,13 @@ the output (its target +/- ``GROOVE_TOL``), on what the fill moved outside the
 groove (at most ``DISP_FILE_TOL``) and on the fill itself against the groove's
 own bound ``fill_bound_final`` (deepest column depth - target; owner decision
 2026-12-13; + ``DISP_FILE_TOL`` for the 3MF); its thinnest wall is reported only.
+A thickened region (``mode = "thicken"`` zone) decides on the thickness added,
+measured on the output (its amount +/- ``THICKEN_TOL``), on what moved outside
+it (at most ``DISP_FILE_TOL``), on the fill against its amount (+
+``DISP_FILE_TOL``), on the signed minimum clearance of the region to each
+neighbour declared in ``min_clearance`` (at least the declared value) and on
+the largest outward step from layer to layer in print pose (at most the
+declared ``max_overhang_step``).
 """
 
 from __future__ import annotations
@@ -89,6 +96,7 @@ SCALE_RTOL = 1e-6        # build-item scale vs fit_plan scale (relative)
 DISP_FILE_TOL = 1e-3     # file displacement vs fit_apply max_disp (mm)
 LIMIT_TOL = 1e-6         # fit_apply limit vs plan-derived limit (mm)
 GROOVE_TOL = 0.02        # re-profiled groove depth within its target +/- 0.02 (as the eye lip)
+THICKEN_TOL = 0.02       # thickness added in a thickened region within its amount +/- 0.02 (as the groove depth)
 
 # inputs in the order they must have been produced (mtime non-decreasing)
 CHAIN = ("fit_plan.json", "fit_apply.json", "retargeted.3mf", "slice/sliced.3mf")
@@ -266,6 +274,35 @@ def evaluate_fit(vf: dict, plan: dict) -> list[dict]:
         rows.append(_row("surco", f"{k} relleno del surco respecto a la retracción sola", fd,
                          f"≤ {_n(fb, 4)} (profundidad del surco − objetivo)",
                          fb is not None and _within(fd, None, fb + DISP_FILE_TOL)))
+
+    tm = {g.get("joint"): g for g in vf.get("thickened", [])}
+    for z in plan.get("zones", []):
+        p = z.get("params", {})
+        if p.get("mode") != "thicken":
+            continue
+        g = tm.get(p["joint"])
+        if g is None:
+            rows.append(_row("engrosado", f"{p['joint']} medido", None, "presente", False))
+            continue
+        k, amt = z["part"], p["amount_final"]
+        rows.append(_row("engrosado", f"{k} espesor añadido en la zona", g.get("added"),
+                         _fmt_b(amt - THICKEN_TOL, amt + THICKEN_TOL),
+                         _within(g.get("added"), amt - THICKEN_TOL, amt + THICKEN_TOL)))
+        od = g.get("outside_disp_max")
+        rows.append(_row("engrosado", f"{k} desplazamiento fuera de la zona respecto a la retracción sola", od,
+                         f"≤ {DISP_FILE_TOL}", _within(od, None, DISP_FILE_TOL)))
+        fd, fb = g.get("fill_disp_max"), p.get("fill_bound_final")
+        rows.append(_row("engrosado", f"{k} engrosado respecto a la retracción sola", fd, f"≤ {_n(fb, 4)} (cantidad)",
+                         fb is not None and _within(fd, None, fb + DISP_FILE_TOL)))
+        for nb, mn in p.get("min_clearance", {}).items():
+            c = (g.get("clearance") or {}).get(nb)
+            rows.append(_row("engrosado", f"{k} holgura mínima a {nb} en la zona", c,
+                             f"≥ {mn} (antes {_n((g.get('clearance_before') or {}).get(nb), 4)})",
+                             _within(c, mn, None)))
+        ms = p.get("max_overhang_step")
+        rows.append(_row("engrosado", f"{k} escalón de voladizo por capa en la zona", g.get("overhang_step"),
+                         f"≤ {ms} (antes {_n(g.get('overhang_step_before'), 4)})",
+                         ms is not None and _within(g.get("overhang_step"), None, ms)))
 
     h = vf.get("height") or {}
     target_h = plan.get("target_height_mm", h.get("target"))
@@ -552,6 +589,30 @@ def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_
                      f"{_n(g.get('outside_disp_max'), 4)} |")
         L.append("")
 
+    L = S["engrosados"] = []
+    if vf.get("thickened"):
+        L += ["## Zonas engrosadas\n",
+              "Zona declarada en `fit.toml` (`[[fit.thicken]]`): la pieza se hace más gruesa solo por la cara visible, "
+              "con una rampa al principio de la zona; la cara de atrás no se mueve. Espesor añadido: mediana (mínimo–"
+              "máximo) por rayos sobre la cara delantera donde se aplica la cantidad entera, en la dirección hacia "
+              "fuera, 3MF de salida menos la misma pieza con solo la retracción (y sus otras zonas). Holgura: "
+              "distancia mínima con signo de la superficie de la zona a cada pieza vecina declarada, exacta entre "
+              "triángulos (negativa = se cortan), antes (origen escalado) y después (salida). "
+              "Escalón de voladizo: lo que una capa sobresale hacia fuera respecto a la de debajo, en la pose de "
+              "impresión, a las alturas de capa del G-code.\n",
+              "| pieza | espesor añadido (mín.–máx.) | cantidad | relleno (límite) | desplazado fuera de la zona | "
+              "holguras antes → después (mínimo) | escalón por capa antes → después (máximo) |\n"
+              "|---|---|---|---|---|---|---|"]
+        for g in vf["thickened"]:
+            cl = "; ".join(f"{nb} {_n((g.get('clearance_before') or {}).get(nb), 4)} → "
+                           f"{_n((g.get('clearance') or {}).get(nb), 4)} ({_n(mn)})"
+                           for nb, mn in (g.get("min_clearance") or {}).items())
+            L.append(f"| {g['part']} | {_n(g.get('added'))} ({_n(g.get('added_min'))}–{_n(g.get('added_max'))}) | "
+                     f"{_n(g.get('amount'))} | {_n(g.get('fill_disp_max'), 4)} ({_n(g.get('fill_bound'), 4)}) | "
+                     f"{_n(g.get('outside_disp_max'), 4)} | {cl} | {_n(g.get('overhang_step_before'), 4)} → "
+                     f"{_n(g.get('overhang_step'), 4)} ({_n(g.get('max_overhang_step'))}) |")
+        L.append("")
+
     L = S["fina"] = ["## Zonas finas: cobertura de extrusión\n"]
     L.append("Cobertura: fracción de los puntos que el escalado dejó finos (espesor < 0,42 mm en la geometría "
              "solo escalada, antes del ajuste) que tienen una extrusión de modelo de la misma pieza a menos de "
@@ -630,7 +691,8 @@ def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_
                  f"{'sí' if r['ok'] else 'NO'} | {'sí' if r['decides'] else 'no'} |")
     L.append("")
     annex = ["## Anexo: mediciones\n", "Tablas completas de las que sale el resultado de arriba.\n"]
-    order = ("head", "otras", "impresion"), ("escala", "juntas", "ojos", "malla", "surcos", "fina", "avisos", "todas")
+    order = ("head", "otras", "impresion"), ("escala", "juntas", "ojos", "malla", "surcos", "engrosados", "fina", "avisos",
+                                             "todas")
     return "\n".join([x for k in order[0] for x in S[k]] + annex + [x for k in order[1] for x in S[k]])
 
 

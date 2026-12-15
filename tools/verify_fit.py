@@ -47,6 +47,17 @@ assembled poses, and measures:
   distance inside the window (``fill_disp_max``, the fill), which the gate
   holds to the groove's own bound ``fill_bound_final`` (deepest column depth -
   target; owner decision 2026-12-13).
+* thickened regions (``reprofile`` zones with ``mode = "thicken"``,
+  ``thicken_measure``): the thickness added along the zone's outward axis
+  where the full amount applies (solid length per front ray of
+  ``meshops.groove_profile``, output minus the retraction alone with the
+  part's other zones), the exact signed minimum
+  clearance of the region to each neighbour named in ``min_clearance``
+  (``meshops.window_clearance``; scaled sources before, output meshes after),
+  the largest outward step from layer to layer of the region in print pose at
+  the object's layer heights from the G-code (``meshops.overhang_steps``), and
+  the same displacement figures as a groove (``groove_displacement``, with the
+  part's other zones in the reference).
 
 Writes ``build/<name>/verify_fit.json``; exits 1 if the gate's evaluation of
 these rows is NO-GO (the G-code side is decided by verify_gcode.py / gate.py).
@@ -70,7 +81,7 @@ import gate as G  # noqa: E402
 import inspect_3mf as I  # noqa: E402
 import meshops as MO  # noqa: E402
 from bambu_job import sliced_object_ids  # noqa: E402
-from fit_plan import GROOVE_STEP, load_inputs, lsq_sphere  # noqa: E402
+from fit_plan import GROOVE_STEP, WINDOW_MODES, load_inputs, lsq_sphere  # noqa: E402
 
 THIN_MM = 0.42           # spec: "zonas con espesor final < 0,42 mm"
 COVER_RADIUS = 0.3       # spec: "extrusión a menos de 0,3 mm en su capa"
@@ -414,9 +425,9 @@ def thin_samples(verts: np.ndarray, faces: np.ndarray, to_plate: np.ndarray, thi
 
 def groove_displacement(zone: dict, verts, faces, out_verts, delta: float, k: float, policy: dict,
                         other_zones_raw: list, pose) -> dict:
-    """How far the output vertices of a part with a groove zone are from where
-    the retraction alone (``fit_apply.apply_part`` with the part's other zones,
-    ``other_zones_raw``, already in raw coordinates) puts them, in final mm
+    """How far the output vertices of a part with a groove or thicken zone are
+    from where the retraction alone (``fit_apply.apply_part`` with the part's
+    other zones, ``other_zones_raw``, already in raw coordinates) puts them, in final mm
     (``k`` = final mm per mesh unit): the largest outside the window
     (``outside_disp_max``), in the window's footprint behind its inner face
     (``back_disp_max``) and in the window (``fill_disp_max``, the fill, held to
@@ -453,6 +464,63 @@ def groove_measure(zone: dict, s: float, src_v, src_f, out_v, out_f) -> dict:
             "depth_max": r(a["depth_max"]), "thickness_min_before": r(b["thickness_min"]),
             "thickness_min": r(a["thickness_min"]), "thickness_floor_before": r(b["thickness_floor_median"]),
             "thickness_floor": r(a["thickness_floor_median"]), "columns": int(a["valid"].sum())}
+
+
+def thicken_measure(zone: dict, s: float, src_v, src_f, out_v, out_f, nb_src: dict, nb_out: dict,
+                    ref_v=None) -> dict:
+    """Thickness added and clearances of a thicken zone, on the scaled source
+    mesh (before) and the output mesh (after), both in the assembled pose at
+    final scale (the zone is in the assembled pose at original scale; ``s`` =
+    final / original). Added thickness: per front ray (``meshops.front_rays``
+    of the source profile) where the full amount applies (``a >= -L +
+    blend``), the solid length along the outward axis after minus before;
+    median, min and max. "Before" is ``ref_v`` when given (the part's
+    vertices where the retraction alone puts them, same faces, same frame), so
+    the part's retraction does not count against the thickening; else the
+    scaled source. The profile window is grown by the amount on its
+    outer side so that it holds the thickened front. Clearances:
+    ``meshops.window_clearance`` of the region to each neighbour, ``nb_src`` /
+    ``nb_out`` = {key: (vertices, faces)} in the same frame."""
+    p = zone["params"]
+    amt = float(p["amount_final"])
+    L, W, D = (float(x) * s for x in p["half_extents_orig"])
+    c = np.asarray(zone["center"], float) * s
+    eo = np.asarray(p["outward"], float)
+    grown = (c + eo * amt / 2, p["along"], p["outward"], (L, W, D + amt / 2), GROOVE_STEP)
+    b = MO.groove_profile(src_v if ref_v is None else ref_v, src_f, *grown)
+    a = MO.groove_profile(out_v, out_f, *grown)
+    full = (b["a"] >= -L + float(p["blend_final"]))[:, None] & MO.front_rays(b, -(D + amt / 2))
+    added = (a["thickness"] - b["thickness"])[full]
+    added = added[np.isfinite(added)]
+    win = (c, p["along"], p["outward"], (L, W, D))
+    r = lambda x: None if x is None else round(float(x), 4)  # noqa: E731
+    return {"part": zone["part"], "joint": p["joint"], "amount": amt,
+            "added": r(np.median(added)) if len(added) else None, "added_min": r(added.min()) if len(added) else None,
+            "added_max": r(added.max()) if len(added) else None, "columns": int(len(added)),
+            "clearance_before": {k: r(x) for k, x in MO.window_clearance(src_v, src_f, *win, nb_src,
+                                                                          GROOVE_STEP).items()} if nb_src else {},
+            "clearance": {k: r(x) for k, x in MO.window_clearance(out_v, out_f, *win, nb_out,
+                                                                   GROOVE_STEP).items()} if nb_out else {},
+            "min_clearance": dict(p["min_clearance"]), "max_overhang_step": p["max_overhang_step"]}
+
+
+def zone_in_print(zone: dict, pose, print_tf, k: float):
+    """A window zone (assembled pose, original scale) in plate coordinates:
+    (centre, along, outward, half extents in final mm). ``print_tf`` maps the
+    part's raw mesh to the plate (scale ``k`` = final mm per mesh unit)."""
+    P = np.asarray(print_tf, float)
+    A = np.asarray(pose, float)
+    c = I.apply(P @ np.linalg.inv(A), np.array([zone["center"]]))[0]
+    R = (P[:3, :3] / k) @ A[:3, :3].T
+    p = zone["params"]
+    return c, R @ np.asarray(p["along"], float), R @ np.asarray(p["outward"], float), \
+        [float(x) * k for x in p["half_extents_orig"]]
+
+
+def layer_mids(tops) -> np.ndarray:
+    """Slicing heights of a G-code's layers (the middle of each, from the bed)."""
+    t = np.asarray(sorted(tops), float)
+    return (np.r_[0.0, t[:-1]] + t) / 2
 
 
 # --------------------------------------------------------------------------
@@ -666,7 +734,7 @@ def main(argv=None) -> int:
         for z in plan["zones"]:
             if z["part"] != k or z["kind"] != "reprofile":
                 continue
-            if z["params"].get("mode") == "groove":
+            if z["params"].get("mode") in WINDOW_MODES:
                 (zr,) = FAp.zones_raw([z], poses[k])
                 in_rz |= MO.groove_window(v0, zr["center"], zr["along"], zr["outward"], z["params"]["half_extents_orig"])
                 continue
@@ -696,7 +764,7 @@ def main(argv=None) -> int:
         k = z["part"]
         M = S @ np.array(poses[k])
         g = groove_measure(z, s, I.apply(M, src[k].verts), src[k].faces, I.apply(M, rt[k].verts), rt[k].faces)
-        others = [x for x in plan["zones"] if x["part"] == k and x["params"].get("mode") != "groove"]
+        others = [x for x in plan["zones"] if x["part"] == k and x is not z]
         g.update(name=nm(k), **groove_displacement(z, src[k].verts, src[k].faces, rt[k].verts, plan["parts"][k]["delta"],
                                                    part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k]))
         g["fill_bound"] = z["params"].get("fill_bound_final")
@@ -747,9 +815,49 @@ def main(argv=None) -> int:
               f"({tc['n_thin_remaining']} samples), uncovered surface {tc['uncovered_surface_fraction']}"
               f"{' (pinned thin)' if pinned_thin else ''}", file=sys.stderr)
 
+    # ---- thickened regions: thickness added, clearances, layer steps in print pose, nothing moved outside
+    thickened = []
+    for z in plan["zones"]:
+        if z["params"].get("mode") != "thicken":
+            continue
+        k = z["part"]
+        M = S @ np.array(poses[k])
+        nbs = list(z["params"]["min_clearance"])
+        for nb in nbs:
+            if nb not in asm:
+                die(f"thicken zone {z['params']['joint']}: neighbour {nb} has no assembled mesh")
+        nb_src = {nb: (I.apply(S @ np.array(poses[nb]), src[nb].verts), src[nb].faces) for nb in nbs}
+        nb_out = {nb: (asm[nb].vertices, asm[nb].faces) for nb in nbs}
+        others = [x for x in plan["zones"] if x["part"] == k and x is not z]
+        ref, _ = FAp.apply_part(src[k].verts, src[k].faces, plan["parts"][k]["delta"], part_k[k], plan["policy"],
+                                FAp.zones_raw(others, poses[k]))
+        g = thicken_measure(z, s, I.apply(M, src[k].verts), src[k].faces, I.apply(M, rt[k].verts), rt[k].faces,
+                            nb_src, nb_out, ref_v=I.apply(M, ref))
+        g.update(name=nm(k), **groove_displacement(z, src[k].verts, src[k].faces, rt[k].verts, plan["parts"][k]["delta"],
+                                                   part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k]))
+        g["fill_bound"] = z["params"].get("fill_bound_final")
+        tops = list(ext.get(labels.get(sl[k].object_id), {}))
+        if not tops:
+            die(f"thicken zone {z['params']['joint']}: no layers of part {k} in {paths['gcode']}")
+        win = zone_in_print(z, poses[k], rt[k].print_tf, part_k[k])
+        hs = layer_mids(tops)
+        ob = MO.overhang_steps(I.apply(rt[k].print_tf, src[k].verts), src[k].faces, *win, hs, GROOVE_STEP)
+        oa = MO.overhang_steps(I.apply(rt[k].print_tf, rt[k].verts), rt[k].faces, *win, hs, GROOVE_STEP)
+        g.update(overhang_step_before=round(ob["step_max"], 4), overhang_step=round(oa["step_max"], 4),
+                 overhang_at_height=None if oa["at_height"] is None else round(oa["at_height"], 3),
+                 overhang_pairs=oa["pairs"], layers=len(hs))
+        thickened.append(g)
+        print(f"  thicken {k}: added {g['added']} ({g['added_min']}..{g['added_max']}, amount {g['amount']}), "
+              f"clearance " + ", ".join(f"{nb} {g['clearance_before'].get(nb)} -> {g['clearance'].get(nb)} (min {x})"
+                                        for nb, x in g["min_clearance"].items())
+              + f", layer step {g['overhang_step_before']} -> {g['overhang_step']} (max {g['max_overhang_step']}), "
+              f"moved outside {g['outside_disp_max']} (behind {g['back_disp_max']}), fill {g['fill_disp_max']} "
+              f"(bound {g['fill_bound']})", file=sys.stderr)
+
     vf = {"name": name, "scale": {"written": s, "plan": plan["scale"], "items": item_scales},
           "joints": jrows, "eyes": eyes, "snaps": snaps, "height": height, "mesh": mesh,
           "reseat": reseat, "thin": thin, **({"grooves": grooves} if grooves else {}),
+          **({"thickened": thickened} if thickened else {}),
           "conventions": {"lengths": "final mm", "source": str(paths["rt"]), "thin_plate_coords": str(paths["sliced"]),
                           "gcode": str(paths["gcode"])}}
     rows = G.evaluate_fit(vf, plan)

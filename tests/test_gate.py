@@ -511,3 +511,60 @@ def test_nogo_when_a_planned_groove_is_not_measured():
     vf.pop("grooves")
     go, names = failing(vg_ok(), vf, plan)
     assert not go and names == ["2:0 groove medido"]
+
+
+# --- local outward thickening
+def plan_vf_thicken(**g):
+    plan, vf = plan_ok(), vf_ok()
+    plan["zones"].append({"part": "2:0", "kind": "reprofile",
+                          "params": {"mode": "thicken", "joint": "2:0 thicken", "amount_final": 0.66,
+                                     "blend_final": 4.5, "min_clearance": {"3:0": 0.07, "1:0": 0.12},
+                                     "max_overhang_step": 0.11, "fill_bound_final": 0.66, "max_disp_final": 0.35}})
+    row = {"part": "2:0", "joint": "2:0 thicken", "name": "strap", "amount": 0.66, "added": 0.652, "added_min": 0.64,
+           "added_max": 0.66, "columns": 300, "clearance_before": {"3:0": 0.071, "1:0": 0.122},
+           "clearance": {"3:0": 0.075, "1:0": 0.125}, "min_clearance": {"3:0": 0.07, "1:0": 0.12},
+           "overhang_step_before": 0.02, "overhang_step": 0.02, "max_overhang_step": 0.11,
+           "outside_disp_max": 0.0, "back_disp_max": 0.0, "fill_disp_max": 0.655}
+    row.update(g)
+    vf["thickened"] = [row]
+    return plan, vf
+
+
+def test_thicken_rows_pass():
+    plan, vf = plan_vf_thicken()
+    go, rows = G.decide(vg_ok(), vf, plan)
+    assert go
+    tr = [r for r in rows if r["group"] == "engrosado"]
+    assert [(r["name"], r["decides"]) for r in tr] == [
+        ("2:0 espesor añadido en la zona", True),
+        ("2:0 desplazamiento fuera de la zona respecto a la retracción sola", True),
+        ("2:0 engrosado respecto a la retracción sola", True),
+        ("2:0 holgura mínima a 3:0 en la zona", True),
+        ("2:0 holgura mínima a 1:0 en la zona", True),
+        ("2:0 escalón de voladizo por capa en la zona", True)]
+    md = G.render_report(rows, vg_ok(), vf, plan, "nota")
+    assert "## Zonas engrosadas" in md and "0.652" in md and "0.071" in md
+
+
+@pytest.mark.parametrize("g, bad", [
+    (dict(added=0.635), "2:0 espesor añadido en la zona"),                    # 0.66 +/- 0.02
+    (dict(added=0.685), "2:0 espesor añadido en la zona"),
+    (dict(added=None), "2:0 espesor añadido en la zona"),
+    (dict(outside_disp_max=0.0011), "2:0 desplazamiento fuera de la zona respecto a la retracción sola"),
+    (dict(fill_disp_max=0.6611), "2:0 engrosado respecto a la retracción sola"),  # bound 0.66 (+ 0.001 file)
+    (dict(clearance={"3:0": 0.0699, "1:0": 0.125}), "2:0 holgura mínima a 3:0 en la zona"),
+    (dict(clearance={"3:0": 0.075}), "2:0 holgura mínima a 1:0 en la zona"),
+    (dict(overhang_step=0.1101), "2:0 escalón de voladizo por capa en la zona"),
+    (dict(overhang_step=None), "2:0 escalón de voladizo por capa en la zona"),
+])
+def test_nogo_on_thicken_rows(g, bad):
+    plan, vf = plan_vf_thicken(**g)
+    go, names = failing(vg_ok(), vf, plan)
+    assert not go and names == [bad]
+
+
+def test_nogo_when_a_planned_thickening_is_not_measured():
+    plan, vf = plan_vf_thicken()
+    vf.pop("thickened")
+    go, names = failing(vg_ok(), vf, plan)
+    assert not go and names == ["2:0 thicken medido"]

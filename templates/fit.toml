@@ -14,3 +14,18 @@
 #                                        # moves out by at most (deepest column depth - depth): a groove's own bound,
 #                                        # not the 0.35 mm socket re-profile limit (owner decision 2026-12-13), so the
 #                                        # fill never passes the target nor reaches the face beside the groove
+
+# Optional, one table per region (after the [fit] keys): make a part thicker on its visible side
+# (fit_plan.thicken_zones, meshops.thicken_fill; agents/fit-engineer.md).
+# [[fit.thicken]]
+# part = "7:0"                           # part key; it needs an assembled pose
+# center_orig = [-0.17, -28.22, 22.61]   # window centre, assembled pose, original mm (keys as [[fit.groove]])
+# along = [0.0, 0.0, 1.0]                # from the ramp into the full amount; the far end (a = +L) lies beyond the part
+# outward = [0.0, -1.0, 0.0]             # visible side: material is added this way, nothing behind the window moves
+# half_extents_orig = [7.71, 8.70, 2.90] # window half-sizes along / across / outward (original mm); its sides lie
+#                                        # beyond the part, its inner face between the part's back face and its front
+# amount = 0.66                          # final mm thicker where the full amount applies
+# blend = 4.55                           # final mm: smoothstep ramp from the window's start to the full amount
+# min_clearance = { "13:0" = 0.076, "3:0" = 0.051 }  # final mm the region keeps to each neighbouring part,
+#                                        # (exact, before the change, rounded down); checked on the final geometry
+# max_overhang_step = 0.11               # final mm: largest outward step from layer to layer in print pose
