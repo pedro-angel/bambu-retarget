@@ -50,7 +50,8 @@ assembled poses, and measures:
 * thickened regions (``reprofile`` zones with ``mode = "thicken"``,
   ``thicken_measure``): the thickness added along the zone's outward axis
   where the full amount applies (solid length per front ray of
-  ``meshops.groove_profile``, output minus scaled source), the signed minimum
+  ``meshops.groove_profile``, output minus the retraction alone with the
+  part's other zones), the exact signed minimum
   clearance of the region to each neighbour named in ``min_clearance``
   (``meshops.window_clearance``; scaled sources before, output meshes after),
   the largest outward step from layer to layer of the region in print pose at
@@ -465,14 +466,18 @@ def groove_measure(zone: dict, s: float, src_v, src_f, out_v, out_f) -> dict:
             "thickness_floor": r(a["thickness_floor_median"]), "columns": int(a["valid"].sum())}
 
 
-def thicken_measure(zone: dict, s: float, src_v, src_f, out_v, out_f, nb_src: dict, nb_out: dict) -> dict:
+def thicken_measure(zone: dict, s: float, src_v, src_f, out_v, out_f, nb_src: dict, nb_out: dict,
+                    ref_v=None) -> dict:
     """Thickness added and clearances of a thicken zone, on the scaled source
     mesh (before) and the output mesh (after), both in the assembled pose at
     final scale (the zone is in the assembled pose at original scale; ``s`` =
     final / original). Added thickness: per front ray (``meshops.front_rays``
     of the source profile) where the full amount applies (``a >= -L +
     blend``), the solid length along the outward axis after minus before;
-    median, min and max. The profile window is grown by the amount on its
+    median, min and max. "Before" is ``ref_v`` when given (the part's
+    vertices where the retraction alone puts them, same faces, same frame), so
+    the part's retraction does not count against the thickening; else the
+    scaled source. The profile window is grown by the amount on its
     outer side so that it holds the thickened front. Clearances:
     ``meshops.window_clearance`` of the region to each neighbour, ``nb_src`` /
     ``nb_out`` = {key: (vertices, faces)} in the same frame."""
@@ -482,7 +487,7 @@ def thicken_measure(zone: dict, s: float, src_v, src_f, out_v, out_f, nb_src: di
     c = np.asarray(zone["center"], float) * s
     eo = np.asarray(p["outward"], float)
     grown = (c + eo * amt / 2, p["along"], p["outward"], (L, W, D + amt / 2), GROOVE_STEP)
-    b = MO.groove_profile(src_v, src_f, *grown)
+    b = MO.groove_profile(src_v if ref_v is None else ref_v, src_f, *grown)
     a = MO.groove_profile(out_v, out_f, *grown)
     full = (b["a"] >= -L + float(p["blend_final"]))[:, None] & MO.front_rays(b, -(D + amt / 2))
     added = (a["thickness"] - b["thickness"])[full]
@@ -823,9 +828,11 @@ def main(argv=None) -> int:
                 die(f"thicken zone {z['params']['joint']}: neighbour {nb} has no assembled mesh")
         nb_src = {nb: (I.apply(S @ np.array(poses[nb]), src[nb].verts), src[nb].faces) for nb in nbs}
         nb_out = {nb: (asm[nb].vertices, asm[nb].faces) for nb in nbs}
-        g = thicken_measure(z, s, I.apply(M, src[k].verts), src[k].faces, I.apply(M, rt[k].verts), rt[k].faces,
-                            nb_src, nb_out)
         others = [x for x in plan["zones"] if x["part"] == k and x is not z]
+        ref, _ = FAp.apply_part(src[k].verts, src[k].faces, plan["parts"][k]["delta"], part_k[k], plan["policy"],
+                                FAp.zones_raw(others, poses[k]))
+        g = thicken_measure(z, s, I.apply(M, src[k].verts), src[k].faces, I.apply(M, rt[k].verts), rt[k].faces,
+                            nb_src, nb_out, ref_v=I.apply(M, ref))
         g.update(name=nm(k), **groove_displacement(z, src[k].verts, src[k].faces, rt[k].verts, plan["parts"][k]["delta"],
                                                    part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k]))
         g["fill_bound"] = z["params"].get("fill_bound_final")

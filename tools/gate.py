@@ -595,8 +595,9 @@ def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_
               "Zona declarada en `fit.toml` (`[[fit.thicken]]`): la pieza se hace más gruesa solo por la cara visible, "
               "con una rampa al principio de la zona; la cara de atrás no se mueve. Espesor añadido: mediana (mínimo–"
               "máximo) por rayos sobre la cara delantera donde se aplica la cantidad entera, en la dirección hacia "
-              "fuera, 3MF de salida menos origen escalado. Holgura: distancia mínima con signo de la superficie de la "
-              "zona a cada pieza vecina declarada (negativa = se cortan), antes (origen escalado) y después (salida). "
+              "fuera, 3MF de salida menos la misma pieza con solo la retracción (y sus otras zonas). Holgura: "
+              "distancia mínima con signo de la superficie de la zona a cada pieza vecina declarada, exacta entre "
+              "triángulos (negativa = se cortan), antes (origen escalado) y después (salida). "
               "Escalón de voladizo: lo que una capa sobresale hacia fuera respecto a la de debajo, en la pose de "
               "impresión, a las alturas de capa del G-code.\n",
               "| pieza | espesor añadido (mín.–máx.) | cantidad | relleno (límite) | desplazado fuera de la zona | "

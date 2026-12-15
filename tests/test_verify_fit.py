@@ -272,6 +272,28 @@ def _thicken_zone(amount=0.5):
                        "min_clearance": {"N": 0.3}, "max_overhang_step": 0.11, "fill_bound_final": amount}}
 
 
+def test_thicken_measure_counts_the_added_thickness_against_the_retraction_alone():
+    # a part retracted (both faces moved in by delta) and thickened: measured against the retraction alone the
+    # added thickness is the amount; against the scaled source it would lose 2 x delta
+    import fit_apply as FAp
+    import meshops as MO
+
+    v, f = _slab()
+    z = _thicken_zone(amount=0.5)
+    z["params"]["max_disp_final"] = 0.54
+    zr = FAp.zones_raw([z], np.eye(4))
+    pol = {"thin_guard": 0.22, "thin_ramp": 0.05}
+    ref, _ = FAp.apply_part(v, f, 0.02, 1.0, pol, [])
+    out, _ = FAp.apply_part(v, f, 0.02, 1.0, pol, zr)
+    g = V.thicken_measure(z, 1.0, v, f, out, f, {}, {}, ref_v=ref)
+    assert g["added"] == pytest.approx(0.5, abs=1e-3)
+    assert g["added_max"] == pytest.approx(0.5, abs=2e-3)
+    # the first full column lies on a facet between a vertex on the ramp (x 0) and one at the full amount (x 0.75)
+    assert 0.45 < g["added_min"] < 0.5
+    src = V.thicken_measure(z, 1.0, v, f, out, f, {}, {})
+    assert src["added"] == pytest.approx(0.5 - 2 * 0.02, abs=2e-3)
+
+
 def test_thicken_measure_added_thickness_and_clearances():
     import meshops as MO
 
