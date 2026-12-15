@@ -678,6 +678,10 @@ def main(argv=None) -> int:
     if max(item_scales.values()) - min(item_scales.values()) > 1e-9 * s:
         die(f"build items carry different scales {item_scales}")
     part_k = {k: uscale(rt[k].print_tf) for k in normal}  # final mm per mesh unit, per part
+    # the scale fit_apply itself used (s x the source's part scale): the reference recomputations of fit_apply below
+    # take exactly its inputs, since a gap zone's repairs are discrete and need not follow a 1e-10 change of scale
+    k_apply = {k: float(plan["scale"]) * float(applied["parts"][k]["part_scale"]) if "part_scale" in applied["parts"].get(k, {})
+               else part_k[k] for k in normal}
     for k in normal:
         if abs(part_k[k] / uscale(src[k].print_tf) - s) > 1e-6 * s:
             die(f"part {k}: print scale {part_k[k]} does not equal item scale {s} x source scale")
@@ -814,7 +818,7 @@ def main(argv=None) -> int:
         g = groove_measure(z, s, I.apply(M, src[k].verts), src[k].faces, I.apply(M, rt[k].verts), rt[k].faces)
         others = [x for x in plan["zones"] if x["part"] == k and x is not z]
         g.update(name=nm(k), **groove_displacement(z, src[k].verts, src[k].faces, rt[k].verts, plan["parts"][k]["delta"],
-                                                   part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k],
+                                                   k_apply[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k],
                                                    gap_nb(k, others)))
         g["fill_bound"] = z["params"].get("fill_bound_final")
         grooves.append(g)
@@ -879,13 +883,13 @@ def main(argv=None) -> int:
         nb_out = {nb: (asm[nb].vertices, asm[nb].faces) for nb in nbs}
         others = [x for x in plan["zones"] if x["part"] == k and x is not z]
         gnb = gap_nb(k, others)
-        ref_args = (src[k].verts, src[k].faces, plan["parts"][k]["delta"], part_k[k], plan["policy"],
+        ref_args = (src[k].verts, src[k].faces, plan["parts"][k]["delta"], k_apply[k], plan["policy"],
                     FAp.zones_raw(others, poses[k]))
         ref, _ = FAp.apply_part(*ref_args, gnb) if gnb else FAp.apply_part(*ref_args)
         g = thicken_measure(z, s, I.apply(M, src[k].verts), src[k].faces, I.apply(M, rt[k].verts), rt[k].faces,
                             nb_src, nb_out, ref_v=I.apply(M, ref))
         g.update(name=nm(k), **groove_displacement(z, src[k].verts, src[k].faces, rt[k].verts, plan["parts"][k]["delta"],
-                                                   part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k],
+                                                   k_apply[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k],
                                                    gnb))
         g["fill_bound"] = z["params"].get("fill_bound_final")
         tops = list(ext.get(labels.get(sl[k].object_id), {}))
@@ -919,7 +923,7 @@ def main(argv=None) -> int:
                         (I.apply(Mn, src[nb].verts), src[nb].faces), (I.apply(Mn, rt[nb].verts), rt[nb].faces))
         others = [x for x in plan["zones"] if x["part"] == k and x is not z]
         g.update(name=nm(k), **groove_displacement(z, src[k].verts, src[k].faces, rt[k].verts, plan["parts"][k]["delta"],
-                                                   part_k[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k],
+                                                   k_apply[k], plan["policy"], FAp.zones_raw(others, poses[k]), poses[k],
                                                    gap_nb(k, others)))
         g["fill_bound"] = z["params"].get("fill_bound_final")
         tops = sorted(ext.get(labels.get(sl[k].object_id), {}))
