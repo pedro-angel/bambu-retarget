@@ -499,8 +499,18 @@ def _n(x, nd=3):
 STATUS_ES = {"verified": "VERIFICADA", "approx": "APROXIMADA", "unverified": "SIN VERIFICAR"}
 
 
+def versions_line(stages: dict[str, dict]) -> str:
+    """Tools and slicer that made the 3MF, from the ``tool_version`` each stage
+    recorded in its JSON (``stages``: {stage: JSON}) and slice's ``slicer_version``."""
+    tools = {n: f"`{d['tool_version']}`" if d.get("tool_version") else "no registrada" for n, d in stages.items()}
+    one = set(tools.values())
+    t = one.pop() if len(one) == 1 else "según la etapa: " + ", ".join(f"{n} {v}" for n, v in tools.items())
+    return f"bambu-retarget {t}; {stages['slice'].get('slicer_version') or 'laminador no registrado'}."
+
+
 def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_note: str,
-                  unused=(), prints=(), deliverable_sha: str | None = None) -> str:
+                  unused=(), prints=(), deliverable_sha: str | None = None,
+                  versions: str | None = None) -> str:
     """First screen: verdict, deliverable, latest print test, red rows, joints
     that do not decide, print summary. Measurement tables go to the annex."""
     S: dict[str, list[str]] = {}
@@ -523,6 +533,7 @@ def render_report(rows: list[dict], vg: dict, vf: dict, plan: dict, deliverable_
     L = S["head"] = [f"# Informe de verificación — {vf.get('name', '')}\n",
                      f"- Resultado: **{verdict(rows)}**. {res}",
                      f"- Entregable: {deliverable_note}",
+                     *([f"- Versiones: {versions}"] if versions else []),
                      f"- Impresión real: {pline}",
                      f"- Juntas que no deciden: {nd.get('approx', 0)} APROXIMADAS y {nd.get('unverified', 0)} "
                      "SIN VERIFICAR.", ""]
@@ -864,8 +875,10 @@ def main(argv=None) -> int:
     if sha:
         note += f" SHA-256 del fichero presente: `{sha}`."
     note += review_copy(v, build / "slice" / "sliced.3mf", dp.parent / "no-go" / dp.name, build / "gate_review.json")
+    versions = versions_line({"fit_plan": plan, "fit_apply": _load(build / "fit_apply.json"),
+                              "retarget": _load(build / "retarget.json"), "slice": _load(build / "slice" / "slice.json")})
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(render_report(rows, vg, vf, plan, note, unused, prints, sha))
+    report_path.write_text(render_report(rows, vg, vf, plan, note, unused, prints, sha, versions))
     for r in rows:
         if r["decides"] and not r["ok"]:
             print(f"{'ACCEPTED' if r.get('exception') else 'FAIL'} {r['group']:9} {r['name']}: "

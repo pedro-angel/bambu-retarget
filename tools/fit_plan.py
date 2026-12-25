@@ -62,6 +62,7 @@ import fit_assembly as FA  # noqa: E402
 import gate as G  # noqa: E402
 import inspect_3mf as I  # noqa: E402
 import meshops as MO  # noqa: E402
+from bambu_job import tool_version  # noqa: E402
 
 JOINT_TYPES = ("clearance", "press", "snap_ball", "eye_socket")
 STATUSES = ("verified", "approx", "unverified")
@@ -806,6 +807,7 @@ def main(argv=None) -> int:
                             "lengths": "final mm unless the name ends in _orig"}}
     out = Path("build") / name / "fit_plan.json"
     out.parent.mkdir(parents=True, exist_ok=True)
+    plan["tool_version"] = tool_version()
     out.write_text(json.dumps(plan, indent=1))
 
     print(f"scale s = {s:.6f}  H_orig = {h_orig:.3f} mm  top {top} bottom {bottom}  "

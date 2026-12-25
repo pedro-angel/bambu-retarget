@@ -91,7 +91,7 @@ import numpy as np
 from scipy.spatial import ConvexHull
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bambu_job import CLEARANCE_KEYS, Job, JobError, effective_process, machine_preset, num, write_json  # noqa: E402
+from bambu_job import CLEARANCE_KEYS, Job, JobError, effective_process, machine_preset, num, tool_version, write_json  # noqa: E402
 
 ROOT_MODEL = "3D/3dmodel.model"
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
@@ -732,7 +732,7 @@ def retarget(job: Job) -> dict:
                                "name": p.name, "object_id": oid, "filament": obj_fil[oid]}
     write_json(job.part_map, part_map)
     report = {
-        "source": str(src), "output": str(out), "scale": scale,
+        "source": str(src), "output": str(out), "tool_version": tool_version(), "scale": scale,
         "order": [o["id"] for o in objs],
         "objects": [{
             "id": o["id"], "order": i + 1, "filament": o["filament"],

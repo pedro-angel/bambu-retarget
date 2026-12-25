@@ -34,6 +34,8 @@ lists the keys in ``different_settings_to_system[slot]``; that list is
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -283,6 +285,21 @@ def num(v) -> float:
     if isinstance(v, list):
         v = v[0]
     return float(str(v).rstrip("%"))
+
+
+def tool_version(root: Path = Path(__file__).resolve().parents[1]) -> str | None:
+    """Commit (12 digits) of the plugin at ``root``: of its clone, with "-modified"
+    when tracked files differ from the commit, else the name of its install
+    directory (Claude Code names it after the commit). None if neither tells it."""
+    if (root / ".git").exists():
+        def git(*args):
+            return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True).stdout.strip()
+        try:
+            commit = git("rev-parse", "HEAD")[:12]
+            return commit + ("-modified" if git("status", "--porcelain", "--untracked-files=no") else "")
+        except (OSError, subprocess.CalledProcessError):
+            return None
+    return root.name if re.fullmatch(r"[0-9a-f]{12}", root.name) else None
 
 
 def write_json(path: Path, obj) -> None:
