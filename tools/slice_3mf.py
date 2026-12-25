@@ -46,7 +46,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bambu_job import (Job, JobError, effective_filament, effective_process, filament_slot_value,  # noqa: E402
-                       machine_preset, write_json)
+                       machine_preset, tool_version, write_json)
 
 CLI_TIMEOUT_S = 1800
 
@@ -66,6 +66,17 @@ def gcode_config_value(gcode: Path, key: str) -> str | None:
             if m:
                 return m.group(1)
             if line.startswith("; CONFIG_BLOCK_END"):
+                break
+    return None
+
+
+def slicer_version(gcode: Path) -> str | None:
+    """Name and version of the slicer, from the G-code header block."""
+    with gcode.open(errors="replace") as f:
+        for line in f:
+            if m := re.match(r"; (BambuStudio \S+)", line):
+                return m.group(1)
+            if line.startswith("; HEADER_BLOCK_END"):
                 break
     return None
 
@@ -180,7 +191,7 @@ def slice_job(job: Job) -> dict:
     declared = declare_overrides(sliced, list(applied),
                                  {i: {k: v["value"] for k, v in fa.items()} for i, fa in fil_applied.items()})
 
-    summary = {"cmd": cmd, "declared_overrides": declared, "exit": rc, "return_code": result.get("return_code"),
+    summary = {"tool_version": tool_version(), "slicer_version": slicer_version(gcode), "cmd": cmd, "declared_overrides": declared, "exit": rc, "return_code": result.get("return_code"),
                "layer_height": float(lh) if lh else None, "process_overrides": applied,
                "presets": {"machine": job.printer.get("machine"), "process": job.printer.get("process"),
                            "filaments": fil_names}}

@@ -40,6 +40,8 @@ Inputs live in the project under `models/<name>/`; outputs go to `build/<name>/`
 
 The manifest declares no version: Claude Code uses the commit as the version, so every merge to `main` is an update. Machines with auto-update enabled for the marketplace receive it on their own; otherwise run `claude plugin marketplace update pedro-angel` and `claude plugin update bambu-retarget@pedro-angel`.
 
+Each stage records the commit it ran with (`tool_version`), and `slice` the slicer's version (`slicer_version`), in its JSON under `build/<name>/`. The report's `Versiones` line names them, because another tool or slicer version can give a slightly different 3MF for the same job.
+
 ## Development
 
 `make test` (unit tests), `make validate` (manifest), `make test-e2e E2E_JOB=<project>/models/<name>/job.toml` (retarget, slice and verify a real job; needs BambuStudio).

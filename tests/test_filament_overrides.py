@@ -253,7 +253,8 @@ def fake_cli(cmd, stdout, stderr, timeout):
     cfg["different_settings_to_system"] = ["enable_prime_tower"] + [""] * len(fils) + [""]
     with zipfile.ZipFile(out / cmd[cmd.index("--export-3mf") + 1], "w") as z:
         z.writestr("Metadata/project_settings.config", json.dumps(cfg))
-    (out / "plate_1.gcode").write_text("; CONFIG_BLOCK_START\n; layer_height = 0.08\n; CONFIG_BLOCK_END\n")
+    (out / "plate_1.gcode").write_text("; HEADER_BLOCK_START\n; BambuStudio 02.09.02.65\n; HEADER_BLOCK_END\n"
+                                       "; CONFIG_BLOCK_START\n; layer_height = 0.08\n; CONFIG_BLOCK_END\n")
     (out / "result.json").write_text(json.dumps({"return_code": 0}))
     return type("R", (), {"returncode": 0})()
 
@@ -262,6 +263,7 @@ def sliced_job(tmp_path, monkeypatch, table=""):
     job = make_job(tmp_path, table)
     job.retargeted.parent.mkdir(parents=True)
     job.retargeted.write_bytes(b"3mf")
+    monkeypatch.setattr(slice_3mf, "tool_version", lambda: "05709d2247db")  # it runs git, not the fake CLI
     monkeypatch.setattr(slice_3mf.subprocess, "run", fake_cli)
     return job, slice_3mf.slice_job(job)
 
@@ -287,6 +289,12 @@ def test_slice_job_without_table_writes_what_it_wrote_before(tmp_path, monkeypat
         assert (job.slice_dir / "presets" / f"filament_{i}.json").read_text() == json.dumps(flat, indent=1) + "\n"
     assert read_cfg(job.slice_dir / "sliced.3mf")["different_settings_to_system"] == \
         ["enable_prime_tower;print_sequence", "", "", ""]
+
+
+def test_slice_job_records_the_tool_and_slicer_versions(tmp_path, monkeypatch):
+    job, _ = sliced_job(tmp_path, monkeypatch)
+    s = json.loads((job.slice_dir / "slice.json").read_text())
+    assert (s["tool_version"], s["slicer_version"]) == ("05709d2247db", "BambuStudio 02.09.02.65")
 
 
 def test_slice_job_fails_before_the_cli_on_a_bad_key(tmp_path, monkeypatch, capsys):

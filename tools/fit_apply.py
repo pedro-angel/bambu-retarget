@@ -64,6 +64,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inspect_3mf as I  # noqa: E402
 import meshops as MO  # noqa: E402
+from bambu_job import tool_version  # noqa: E402
 from fit_plan import (GROOVE_STEP, REPROFILE_MAX_DISP, WINDOW_MODES, check_component_scale, load_inputs,  # noqa: E402
                       rigid_scale)
 
@@ -469,6 +470,7 @@ def main(argv=None) -> int:
         report["parts"][z["part"]]["thicken"][z["params"]["joint"]]["clearance_final"] = got
         print(f"        {z['params']['joint']}: clearance " + ", ".join(
             f"{nb} {x} (min {z['params']['min_clearance'][nb]})" for nb, x in got.items()))
+    report["tool_version"] = tool_version()
     (build / "fit_apply.json").write_text(json.dumps(report, indent=1))
     bad = [k for k, v in report["parts"].items() if v.get("written") and not v["limit_ok"]]
     if bad:
