@@ -13,6 +13,9 @@ usage: bambu-retarget <command> [args]
   init <name>            copy job.toml, fit.toml, joints.toml templates to models/<name>/
   inspect <args...>      inspect_3mf.py (geometry report, renders); --help for arguments
   assemble <args...>     fit_assembly.py (rebuild an incoherent assembly); --help for arguments
+  mesh-check <file>      closed (watertight) meshes? more triangles than needed? 3MF or STL (exit 1 = not closed)
+  mesh-repair <file> --out <repaired.3mf>
+                         close open or non-manifold meshes; paint and the rest of the 3MF stay
   fit <job.toml>         fit plan + mesh application  -> build/<name>/fit_plan.json, vertex_overrides/
   retarget <job.toml>    single-plate by-object 3MF   -> build/<name>/retargeted.3mf
   slice <job.toml>       retarget, then slice         -> build/<name>/slice/
@@ -40,6 +43,8 @@ case "$cmd" in
     echo "created $d from templates; edit name, source, [output], [filaments], [expect] in job.toml" ;;
   inspect)  run inspect_3mf "$@" ;;
   assemble) run fit_assembly "$@" ;;
+  mesh-check)  run mesh_check check "$@" ;;
+  mesh-repair) run mesh_check repair "$@" ;;
   fit)          need_job "$@"; run fit_plan "$@"; run fit_apply "$@" ;;
   retarget)     need_job "$@"; run retarget_3mf "$@" ;;
   slice)        need_job "$@"; run retarget_3mf "$1"; run slice_3mf "$@" ;;

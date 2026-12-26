@@ -36,6 +36,19 @@ bambu-retarget all models/<name>/job.toml
 
 Inputs live in the project under `models/<name>/`; outputs go to `build/<name>/` and `out/<name>/`. Paths in `job.toml` are relative to the project directory.
 
+## Open meshes and needless triangles
+
+```
+bambu-retarget mesh-check <model.3mf|part.stl>                        # exit 1 = a mesh is not closed
+bambu-retarget mesh-repair <model.3mf|part.stl> --out <repaired.3mf>
+```
+
+BambuStudio asks to repair a model with non-manifold or open edges in another program where it has no repair of its own. `mesh-check` finds those edges, triangles that face the wrong way and bodies that are inside out, per part. It also says how many triangles each part has and how many the same shape needs within the slicer's resolution (0.012 mm); it marks a part from 10 times as many, or above 1,000,000. `--scale 0.4` measures that at the size a model will be printed.
+
+`mesh-repair` changes only the defects. Paint, names, plates and settings stay. Holes up to 5 mm are closed; a larger one is refused until `--max-hole` allows it, because closing it guesses the missing shape. When a part cannot be closed, the tool says why and writes nothing. Use the repaired 3MF as `source` in `job.toml`. The rules and limits are in the header of `tools/mesh_check.py`.
+
+It does not measure wall thickness and does not judge bodies that pass through each other: the slicer joins those.
+
 ## Versions
 
 The manifest declares no version: Claude Code uses the commit as the version, so every merge to `main` is an update. Machines with auto-update enabled for the marketplace receive it on their own; otherwise run `claude plugin marketplace update pedro-angel` and `claude plugin update bambu-retarget@pedro-angel`.
