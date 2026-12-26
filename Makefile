@@ -1,5 +1,5 @@
 UV ?= uv
-PYTEST = $(UV) run --with pytest==9.2.0 --with numpy==2.5.5 --with scipy==1.18.1 --with defusedxml==0.7.1 --with trimesh==5.2.2 --with embreex==4.4.0.post1 --with matplotlib==3.11.2 --with shapely==2.2.0 pytest
+PYTEST = $(UV) run --with pytest==9.2.0 --with numpy==2.5.5 --with scipy==1.18.1 --with defusedxml==0.7.1 --with trimesh==5.2.2 --with embreex==4.4.0.post1 --with matplotlib==3.11.2 --with shapely==2.2.0 --with manifold3d==4.0.0 pytest
 
 .DEFAULT_GOAL := help
 .PHONY: help test test-e2e validate

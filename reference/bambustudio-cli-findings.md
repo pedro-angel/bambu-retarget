@@ -29,3 +29,11 @@ keep — every finding feeds the design in `docs/superpowers/specs/2026-12-06-re
 ## GUI load differs from CLI load (2026-12-07, observed by the owner in the GUI)
 
 The CLI-exported `sliced.3mf` stored `enable_support = 1` and its G-code contained supports, but `different_settings_to_system[0]` listed only `enable_prime_tower`. The GUI showed "Enable support" unchecked and warned about floating regions: it applies the named system preset plus only the listed keys. Consequence: every process override must be listed there (`slice_3mf.py` `declare_overrides`; gate check `overrides_declared_for_gui`). The CLI reload check cannot detect this.
+
+## Mesh statistics of `--info` (2026-12-26, BambuStudio 02.09.02.65)
+
+Observed on meshes broken on purpose, written once as 3MF and once as STL:
+
+- `manifold = no` counts only edges with more than two triangles (`non_manifold_edges`). A mesh with a hole reads `manifold = yes` and has an `open_edges` line; read both.
+- A 3MF is read by vertex index: two bodies that share an edge are non-manifold, and the same bodies with their own copy of the edge's vertices are manifold. An STL is joined by position on load, and the loader drops repeated triangles and fins and turns wrong-facing ones by itself; from a 3MF it does none of that.
+- Wrong-facing triangles in a 3MF are not reported as an error; they show as a `number_of_parts` above the real one.
