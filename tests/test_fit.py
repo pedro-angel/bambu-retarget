@@ -1381,6 +1381,21 @@ def test_ligament_along_the_displacement():
     assert MO.gap_ligament(out, f, info["wall_faces"], nv, nf, along=[0, 0, 1.0]) <= lig
 
 
+def test_ligament_does_not_pair_the_wall_with_the_far_side_of_the_neighbour(monkeypatch):
+    v, f = square_tube(inner=1.0, outer=2.0)
+    nv, nf = frustum(h0=0.95, h1=0.95)
+    disp, info = MO.gap_fill(v, f, nb_vertices=nv, nb_faces=nf, target=0.2, blend=0.05, **GAP)
+    out, wf = v + disp, info["wall_faces"]
+    alone = MO.gap_ligament(out, f, wf, nv, nf, along=[0, 0, 1.0], return_all=True)
+    far = trimesh.creation.icosphere(subdivisions=4, radius=1.0)       # 5,120 faces of the neighbour, 10 away
+    fv, ff = np.vstack([nv, far.vertices + [0, 0, 10.0]]), np.vstack([nf, far.faces + len(nv)])
+    pairs, real = [], MO.closest_on_triangles
+    monkeypatch.setattr(MO, "closest_on_triangles", lambda p, a, b, c: pairs.append(len(p)) or real(p, a, b, c))
+    both = MO.gap_ligament(out, f, wf, fv, ff, along=[0, 0, 1.0], return_all=True)
+    assert all(np.array_equal(x, y) for x, y in zip(alone, both, strict=True))
+    assert sum(pairs) <= len(wf) * len(nf)
+
+
 def test_gap_stats_and_face_overhang():
     v, f = square_tube(inner=1.0, outer=2.0)
     nv, nf = frustum(h0=0.95, h1=0.95)
