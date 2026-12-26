@@ -1785,6 +1785,8 @@ def gap_ligament(vertices, faces, wall_faces, nb_vertices, nb_faces, along, retu
     air, tangent to a rounded edge); the smallest length (with ``return_all``:
     also the centroids and lengths, ``inf`` where not counted). Units of the
     mesh; ``inf`` when no ray counts."""
+    from scipy.spatial import cKDTree
+
     v = np.asarray(vertices, float)
     f = np.asarray(faces)
     wf = np.asarray(wall_faces, int)
@@ -1792,7 +1794,10 @@ def gap_ligament(vertices, faces, wall_faces, nb_vertices, nb_faces, along, retu
         return float("inf")
     ov, of = np.asarray(nb_vertices, float), np.asarray(nb_faces)
     cen = v[f[wf]].mean(1)
-    d, q, _ = _closest_on_faces(cen, ov[of], float(np.ptp(np.vstack([v, ov]), 0).max()))
+    # The nearest vertex bounds the distance to the nearest face, so this reach (plus rounding slack) misses no
+    # closest point; one as long as the model pairs every wall face with every face of the neighbour.
+    reach = float(cKDTree(ov[np.unique(of)]).query(cen)[0].max()) + 1e-9 * float(np.ptp(np.vstack([v, ov]), 0).max())
+    d, q, _ = _closest_on_faces(cen, ov[of], reach)
     ea = np.asarray(along, float) / np.linalg.norm(along)
     dirs = cen - q
     dirs -= np.outer(dirs @ ea, ea)
