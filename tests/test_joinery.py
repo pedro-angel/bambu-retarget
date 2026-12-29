@@ -74,6 +74,18 @@ def test_every_source_is_explained():
             assert key in text or key.rsplit("-", 1)[0] in text, key
 
 
+def test_a_joint_too_small_for_its_play_is_refused(capsys):
+    for words in (["ari-tsugi", "w=10", "h=5"],
+                  ["ari-tsugi", "w=12", "h=5", "--play", "0.2"],
+                  ["kama-tsugi", "w=6", "h=5"],
+                  ["chigiri", "w=5", "h=5", "--play", "0.2"]):
+        code, out = run(capsys, "make", *words)
+        assert code == 1 and "slip past" in out, (words, out)
+    code, out = run(capsys, "strength", "ari-tsugi", "w=10", "h=5", "--pull",
+                    "4")
+    assert code == 1 and "slip past" in out
+
+
 # ---------- the checks find what is wrong ----------
 
 def two(a, b, **more):
@@ -247,9 +259,13 @@ def test_strength_says_yes_no_and_open(capsys):
     assert code == 0 and out.count("  ok") == 2 and "Calculated" in out
     code, out = run(capsys, "strength", "oire-ari-kake", "--weight", "30",
                     "--arm", "200")
-    assert code == 1 and "enough from" in out
-    code, out = run(capsys, "strength", "ari-tsugi", "--weight", "1")
-    assert code == 1 and "does not hold" in out
+    assert code == 1 and "enough with w=" in out
+    # ari-tsugi is open upwards: no part of a load may go there
+    for load in (["--weight", "1"], ["--weight", "0.03", "--arm", "1200"],
+                 ["--pull", "100", "--weight", "0.15"],
+                 ["--force", "-1,0,-0.5"]):
+        code, out = run(capsys, "strength", "ari-tsugi", *load)
+        assert code == 1 and "does not hold" in out, load
 
 
 def test_the_size_it_proposes_is_enough(capsys):
@@ -265,8 +281,8 @@ def test_the_size_it_proposes_is_enough(capsys):
 
 def test_coupon_marks_the_sets(tmp_path, capsys):
     code, out = run(capsys, "coupon", "ari-tsugi", "w=16", "h=8", "--plays",
-                    "0.1,0.2", "--out", str(tmp_path))
-    assert code == 0, out
+                    "0.1,0.2,0.05", "--out", str(tmp_path))
+    assert code == 0 and out.count("left out") == 1, out
     j = cat.build("ari-tsugi", w=16, h=8)
     b = j["b"]
     plain = c.on_plate(b.solid, b.up).volume()
@@ -303,6 +319,14 @@ def test_keys_with_a_taper_follow_the_play(capsys):
     j = cat.build("sao-shachi-tsugi", **sashimono.with_play(
         "sao-shachi-tsugi", {}, 0.2))
     assert j.proud["key1"] == pytest.approx(2 * 0.2 / 0.05)
+
+
+def test_a_cut_keeps_what_is_wider_beyond_the_joint():
+    model = c.box(-100, 100, 0, 30, 0, 12) + c.box(-100, -70, -30, 60, 0, 12) \
+        + c.box(70, 100, 0, 30, 0, 40)
+    joint, _ = sashimono.cut(model, "ari-tsugi", {}, c.X, c.Z, 0)
+    assert sum(p.solid.volume() for p in joint.parts) \
+        == pytest.approx(model.volume(), rel=1e-4)
 
 
 def test_cut_keeps_the_model(tmp_path, capsys):
@@ -394,3 +418,30 @@ def test_a_bar_between_two_joints(capsys):
     code, out = run(capsys, "strength", "komisen-hozo", "--pull", "5",
                     "--between", "100")
     assert code == 2 and "across the bar" in out
+    code, out = run(capsys, "strength", "chigiri", "--force", "0,0,20",
+                    "--between", "60")
+    assert code == 1 and "must not slide out" in out
+
+
+def test_shear_across_the_layers_also_splits_them():
+    # a 20 x 20 tenon, short, loaded across: 1.5 V / A against the layers
+    t = c.box(-1, 6, -10, 10, 10, 30)
+    a = c.box(-60, 0, -30, 30, 0, 40) + t
+    joint = two(a, c.box(0, 80, -30, 30, 0, 40) - t, section=(60, 40))
+    down = st.Strength(joint, 0, 0).under(-c.Z, 0 * c.X, "petg")
+    assert 1 / down["use"] < 1.03 * 0.577 * 29 * 400 / 1.5
+
+
+def test_a_part_higher_than_the_printer_is_refused(capsys):
+    code, out = run(capsys, "make", "sanpo-dome", "stub=300")
+    assert code == 1 and "is the limit" in out
+
+
+def test_an_angle_section_does_not_twist_like_a_block():
+    s = np.zeros((120, 120), bool)
+    s[:24], s[:, :24] = True, True              # L 30 x 30 x 6, 0.25 mm
+    made = st.Sections.__new__(st.Sections)
+    made.items = []
+    made._add(None, None, s, 0, [1, 2], c.X, 0.0, np.zeros(3), 0.25)
+    thin = 54 * 6 ** 2 / 3
+    assert 0.9 * thin < 1 / made.items[0]["twist"] < 1.35 * thin

@@ -345,10 +345,65 @@ class Freedom:
             raise RuntimeError(f"freedom: {r.message}")
         return -r.fun
 
+    def holds(self, force, moment, at):
+        """Does the shape hold this load on the loaded member? No way out
+        may follow the load, however small that part of it is."""
+        force = np.asarray(force, float)
+        m = np.asarray(moment, float) + np.cross(np.asarray(at) - self.o,
+                                                 force)
+        size = np.linalg.norm(np.concatenate([force, m / self.size]))
+        # a small force next to a large moment counts too
+        return (self.moves(self.joint.load, force / size,
+                           m / self.size / size) < 1e-6)
+
     def held(self):
         """Load cases that the shape alone holds, keys staying in place."""
         return [k for k, (f, m) in cases(self.joint).items()
                 if self.moves(self.joint.load, f, m) < 1e-5]
+
+
+def slips(joint, play, play_up, margin=4.0):
+    """Held motions that the printed parts would no longer stop.
+
+    The faces are compared without play. A tongue only a little wider than
+    its neck then holds on paper and slips through its socket in the hand.
+    So the loaded part is moved through the others with `margin` times the
+    play: it has to run into them."""
+    if play <= 0:
+        return []
+    s = fitted(joint, margin * play, margin * play_up)
+    if any(v.is_empty() for v in s.values()):
+        return ["everything: the play eats a part"]
+    pts = np.vstack([t.reshape(-1, 3) for *_, t in contacts(joint)])
+    o, reach = (pts.min(0) + pts.max(0)) / 2, np.ptp(pts, axis=0).max()
+
+    def split(names):
+        return [Manifold.batch_boolean([v for k, v in s.items()
+                                        if (k in names) == b], OpType.Add)
+                for b in (True, False)]
+    still = {joint.names[i] for i in grounds(joint)}
+    # the loaded part alone, and with the keys going along
+    alone, block = split({joint.load}), split(set(joint.names) - still)
+    held = Freedom(joint).held()
+    also = Freedom(joint, keys_stay=False).held() if len(s) > 2 else []
+    out = []
+    for k, mine, rest in [(k, *alone) for k in held] \
+            + [(k, *block) for k in also]:
+        f, m = cases(joint)[k]
+        for t in np.linspace(0, 1, 41)[1:]:
+            if np.any(f):
+                moved = mine.translate(f * t * reach)
+            else:                       # turned about the middle, up to 40°
+                a = np.radians(40 * t)
+                K = np.cross(np.eye(3), -m)
+                R = np.eye(3) + np.sin(a) * K + (1 - np.cos(a)) * K @ K
+                moved = mine.transform(np.hstack([R, (o - R @ o)[:, None]]))
+            if (moved ^ rest).volume() > 0.02:
+                break
+        else:
+            if k not in out:
+                out.append(k)
+    return out
 
 
 # ---------- assembly ----------
@@ -485,6 +540,10 @@ def compose(bars, placed, ground, load, away, up, apart, play=0.10,
     keys = []
     for n, (j, M, who) in enumerate(placed, 1):
         fit = fitted(j, play, play_up)
+        lost = slips(j, play, play_up)
+        if lost:
+            raise ValueError(f"joint {n} is too small for its play: "
+                             f"{', '.join(lost)}")
         room = Manifold.batch_boolean([p.body or p.solid for p in j.parts],
                                       OpType.Add).transform(M)
         for p in j.parts:
@@ -509,4 +568,5 @@ def compose(bars, placed, ground, load, away, up, apart, play=0.10,
     parts = keys + [Part(b.name, drawn[b.name], b.up, end=b.end)
                     for b in bars]
     return Joint(parts, ground, load, np.asarray(away, float),
-                 np.asarray(up, float), apart), real
+                 np.asarray(up, float), apart,
+                 params={"composed": True}), real

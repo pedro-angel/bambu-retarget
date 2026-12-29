@@ -47,6 +47,7 @@ PLASTICS = {
 SHEAR = 0.577
 # share of the calculated strength to use; assumed, until prints are loaded
 ADVICE = {"short": 1 / 3, "lasting": 1 / 6}
+BEYOND = 1.5                        # breaking load over first damage, at most
 FRICTION = 0.2                      # a key needs no more than this to stay
 G = 9.81
 
@@ -59,15 +60,27 @@ def strength(plastic, normal, up):
     return pull, SHEAR * pull
 
 
-def bar(width, height, across=False, plastic="petg"):
-    """What an uncut bar of this section holds, by the same rules: N, N mm.
-    `across`: printed standing, layers across the bar."""
-    up = c.X if across else c.Z
-    s, t = strength(plastic, c.X, up)
+def between(plastic, along, way, up):
+    """Shear strength of a cut for a shear force in the direction `way`:
+    across the layers it also shears one layer off the other."""
+    low = SHEAR * PLASTICS[plastic]["z"]
+    s = float(np.dot(way, up)) ** 2
+    return along * low / (along * s + low * (1 - s))
+
+
+def bar(joint, plastic):
+    """What the loaded member holds uncut, by the same rules: N, N mm."""
+    width, height = joint.section
+    n, u = joint.away, joint.up
+    up = joint[joint.load].up
+    s, t = strength(plastic, n, up)
+    t_up, t_side = (between(plastic, t, v, up) for v in (u, np.cross(u, n)))
     a = width * height
     lo, hi = sorted((width, height))
-    return {"pull": s * a, "push": s * a, "up": t * a / 1.5,
-            "down": t * a / 1.5, "side+": t * a / 1.5, "side-": t * a / 1.5,
+    t = min(t_up, t_side)
+    return {"pull": s * a, "push": s * a, "up": t_up * a / 1.5,
+            "down": t_up * a / 1.5, "side+": t_side * a / 1.5,
+            "side-": t_side * a / 1.5,
             "bend down": s * a * height / 6, "bend up": s * a * height / 6,
             "bend side+": s * a * width / 6, "bend side-": s * a * width / 6,
             "twist+": t * hi * lo ** 2 / (3 + 1.8 * lo / hi),
@@ -289,11 +302,16 @@ class Sections:
         inertia = (d.T @ d) * h * h + np.eye(2) * area * h * h / 12
         w, _ = np.linalg.eigh(inertia)
         b = np.sqrt(12 * w[0] / area)               # equivalent rectangle
-        a = area / b
         _, islands = ndimage.label(s)
-        polar = np.trace(inertia)
-        twist = (3 + 1.8 * min(b / a, 1)) / (a * b * b) if islands == 1 \
-            else np.linalg.norm(d, axis=1).max() / polar
+        # torsion: as a rectangle no thicker than the widest circle that fits,
+        # so that an L or a U does not count as a block; islands add up
+        lab, _ = ndimage.label(s)
+        deep = 2 * h * ndimage.distance_transform_edt(np.pad(s, 1))[1:-1, 1:-1]
+        ids = range(1, islands + 1)
+        size = ndimage.sum(s, lab, ids) * h * h
+        thick = np.minimum(ndimage.maximum(deep, lab, ids), b)
+        twist = 1 / np.sum(size * thick / (3 + 1.8 * np.minimum(
+            thick * thick / size, 1)))
         o = np.zeros(3)
         o[ax] = pos
         o[other] = ctr
@@ -322,10 +340,15 @@ class Sections:
             m = np.cross(s["normal"], M)[other]
             g = s["inv"] @ m
             bend = np.abs(s["d"] @ g).max() + s["h"] / 2 * np.abs(g).sum()
-            S, T = strength(plastic, s["normal"], s["part"].up)
-            use = np.hypot((abs(pull) + bend) / S, (shear + tw) / T)
+            up = s["part"].up
+            S, T = strength(plastic, s["normal"], up)
+            V = R - R[ax] * s["normal"]
+            size = np.linalg.norm(V)
+            Tv = between(plastic, T, V / size, up) if size > 0 else T
+            Tt = min(T, SHEAR * PLASTICS[plastic]["z"])
+            use = np.hypot((abs(pull) + bend) / S, shear / Tv + tw / Tt)
             kinds = {"pull": abs(pull) / S, "bending": bend / S,
-                     "shear": shear / T, "torsion": tw / T}
+                     "shear": shear / Tv, "torsion": tw / Tt}
             out.append((use, dict(part=s["part"].name,
                                   plane="xyz"[ax], at=float(s["o"][ax]),
                                   area=float(s["area"]),
@@ -352,6 +375,7 @@ class Strength:
             size, 1))) / 48), 0.15)
         self.solids = solids or c.fitted(joint, play, play_up)
         self.bed = Bed(joint, patches, max(size) / 24)
+        self.freedom = c.Freedom(joint, patches)
         self.sections = Sections(joint, self.solids, self.bed, self.cell)
 
     def _first(self, force, moment, plastic, at, gone):
@@ -381,10 +405,14 @@ class Strength:
 
         A thin edge can give way long before the joint does. So whatever
         gives way first is taken out and the rest is loaded again; `use` is
-        that of the strongest state on the way, `first` that of the first
-        damage."""
+        that of the strongest state on the way, but the load is never put
+        higher than `BEYOND` times the one of the first damage, `first`."""
         gone = np.zeros(len(self.bed.P), bool)
         best = first = None
+        if not self.freedom.holds(force, moment,
+                                  self.bed.o if at is None else at):
+            return dict(use=np.inf, part=None, mode="not held", rub={},
+                        first=np.inf)
         for _ in range(12):
             r = self._first(force, moment, plastic, at, gone)
             if r is None:
@@ -399,7 +427,8 @@ class Strength:
         if best is None:
             return dict(use=np.inf, part=None, mode="not held", rub={},
                         first=np.inf)
-        return dict(best, first=first["use"], first_part=first["part"])
+        return dict(best, use=max(best["use"], first["use"] / BEYOND),
+                    first=first["use"], first_part=first["part"])
 
     def table(self, plastic):
         """Load case -> what it holds alone (N or N mm) and where it gives

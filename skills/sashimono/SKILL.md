@@ -23,18 +23,18 @@ Joints that hold by their shape, for parts printed on a Bambu Lab A1 in PLA Basi
 | A bar with a joint at each end, load in its middle | `strength JOINT w=24 h=30 --weight 4 --between 126` |
 | A force at any angle | `angles JOINT --from pull --to down` |
 | Compare widths, heights, sizes | `table JOINT w=20,30,40 h=10,20` |
-| Find the play for a printer | `coupon JOINT w=16 h=8 --out FOLDER` |
+| Find the play for a printer | `coupon JOINT w=24 h=10 --out FOLDER` |
 
 The parts of `make` are the joint with short ends. Give the length of the members beyond the joint with `stub=`, a bar with the splice in its middle with `--total 300`, or build the whole design with `compose` (step 5).
 
-`make` and `cut` write nothing if a check fails, and exit 1. The checks: one closed body per part, no overlap, the play on every face, held in every direction the catalog says, goes together without collision, prints without supports.
+`make` and `cut` write nothing if a check fails, and exit 1. The checks: one closed body per part, no overlap, the play on every face, held in every direction the catalog says, also with four times the play (a joint too small for its play slips apart), goes together without collision, prints without supports.
 
 ## Method
 
 1. **Write down the job**: which parts, their section, each load with its direction and its arm, how long it lasts, whether it must come apart, which faces show. Then the object around it: does it stand without tipping under that load, and does what it carries fit? Ask only for what you cannot assume and say; the load and whether it comes apart change the choice most.
 2. **Choose** with the table below, then read the joint's page in [references/catalog.md](references/catalog.md) and look at its drawing in `blueprints/`.
 3. **Turn it** so that the main load does not push along the open direction, and so that layers do not lie across the necks. A joint that is open one way needs gravity, a neighbour or a key to close that way.
-4. **Size it** with `strength` for each load, both plastics. If it fails, first use a joint with more bearing, then a larger section. The output says from which size it is enough.
+4. **Size it** with `strength` for each load, both plastics. If it fails, first use a joint with more bearing, then a larger section. The output names a size that is enough, built and calculated again.
 5. **Make it** with `make`, `cut`, or, for several joints in one design, a script like [examples/box.py](examples/box.py). [references/design.md](references/design.md) explains it.
 6. **Look at the drawing** that was written, before you show it: open the SVG in a browser and take a screenshot.
 7. **Hand over** as described below.
@@ -60,7 +60,7 @@ The parts of `make` are the joint with short ends. Give the length of the member
 
 ## Strength
 
-The tool gives where the joint **breaks**, and two advised loads: a third of it for a load of minutes (`short`), a sixth for one that stays (`lasting`). Give the user the advised load for their case first, then the breaking one. `pull` is along the loaded member, `bend down` presses its far end down. If they did not say how long, take `lasting`. If they named no load, give the lasting value of the one load the object will most likely see, and say which.
+The tool gives where the joint **breaks**, and two advised loads: a third of that for a load of minutes (`short`), a sixth for one that stays (`lasting`). Give the user the advised load for their case first, then the breaking one. `pull` is along the loaded member, `bend down` presses its far end down. If they did not say how long, take `lasting`. If they named no load, give the lasting value of the one load the object will most likely see, and say which.
 
 - It is a calculation from Bambu Lab's data sheets, not a measurement. No joint here has been loaded until it broke. Say so with every figure.
 - `free` means that only friction holds that motion. Never count on it.

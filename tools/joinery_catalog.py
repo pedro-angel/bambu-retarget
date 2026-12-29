@@ -404,7 +404,7 @@ def suitsuki_zan(w=60.0, t=10.0, batten=14.0, batten_h=12.0, depth=None,
     return Joint([Part("b", b, -Z, end=Z, held=Y),
                   Part("a", a, Z, end=-X)],
                  "a", "b", Z, Y, [(["b"], [(0, w + 5, 0)])],
-                 section=(w, batten),
+                 section=(batten, w),
                  dims=[("neck", (-neck / 2, w / 2, 0), (neck / 2, w / 2, 0)),
                        ("depth", (batten / 2, w / 2, -depth),
                         (batten / 2, w / 2, 0)),
@@ -582,7 +582,7 @@ def ishidatami_gumi(t=8.0, h=60.0, n=None, stub=None):
         c = box(-0.5, t, 0, t, z0, z1), box(0, t, -0.5, t, z0, z1)
         a, b = (a + c[0], b) if i % 2 == 0 else (a, b + c[1])
     return Joint([Part("a", a, -Y, end=-X), Part("b", b, -X, end=-Y)],
-                 "a", "b", -Y, Z, [(["b"], [(t + 5, 0, 0)])], section=(h, t),
+                 "a", "b", -Y, Z, [(["b"], [(t + 5, 0, 0)])], section=(t, h),
                  dims=[("finger", (t, t, 0), (t, t, h / n)),
                        ("t", (-stub, 0, h), (-stub, t, h))])
 
@@ -620,7 +620,7 @@ def ari_gumi(t=8.0, h=60.0, n=None, slope=0.25, edge=None, stub=None):
     a = box(-stub, 0, 0, t, 0, h) + tails
     b = box(0, t, -stub, t, 0, h) - a
     return Joint([Part("a", a, -Y, end=-X), Part("b", b, -X, end=-Y)],
-                 "b", "a", -X, Z, [(["a"], [(0, t + 5, 0)])], section=(h, t),
+                 "b", "a", -X, Z, [(["a"], [(0, t + 5, 0)])], section=(t, h),
                  dims=[("pitch", (t, t, edge), (t, t, edge + pitch)),
                        ("edge", (0, t, 0), (0, t, edge)),
                        ("t", (-stub, 0, h), (-stub, t, h))])
@@ -644,7 +644,7 @@ def kakushi_ari(t=8.0, h=60.0, n=None, slope=0.25, skin=None, edge=None,
     a = box(-stub, 0, 0, t, 0, h) + (mitre - core) + tails
     b = box(0, t, -stub, t, 0, h) - a
     return Joint([Part("a", a, -Y, end=-X), Part("b", b, -X, end=-Y)],
-                 "b", "a", -X, Z, [(["a"], [(0, t + 5, 0)])], section=(h, t),
+                 "b", "a", -X, Z, [(["a"], [(0, t + 5, 0)])], section=(t, h),
                  dims=[("pitch", (k, k, edge), (k, k, edge + pitch)),
                        ("skin", (-stub, k, h), (-stub, t, h)),
                        ("edge", (0, t, 0), (0, t, edge)),

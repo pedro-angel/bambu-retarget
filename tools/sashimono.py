@@ -130,6 +130,11 @@ def checks(joint, solids, play, play_up, nozzle=0.4, holds=None):
         say(not lost, "the shape holds "
             + (f"everything the catalog says ({len(holds)} of 12 motions)"
                if not lost else f"no longer: {', '.join(sorted(lost))}"))
+    lost = [] if joint.params.get("composed") else \
+        c.slips(joint, play, play_up)
+    if lost:
+        say(False, "too small for its play, the parts would slip past each "
+            f"other: {', '.join(lost)}")
     bad = c.walk(joint, solids)
     say(not bad, "it goes together and comes apart without collision"
         if not bad else f"it does not go together: {bad[0]}")
@@ -137,6 +142,8 @@ def checks(joint, solids, play, play_up, nozzle=0.4, holds=None):
     for p in joint.parts:
         r = c.printing(solids[p.name], p.up, layer, line)
         why = []
+        if r["height"] > BED:
+            why.append(f"{r['height']:.0f} mm high, {BED:.0f} is the limit")
         if r["hanging"]:
             why.append(f"{r['hanging']:.1f} mm2 hang in the air")
         if r["span"] > 25:
@@ -281,8 +288,16 @@ def write_all(folder, stem, joint, solids, title, report, lines):
 NEWTON = ("pull", "push", "up", "down", "side+", "side-")
 
 
+def strong(joint, play, play_up, solids=None):
+    lost = c.slips(joint, play, play_up)
+    if lost:
+        raise ValueError("it is too small for its play, the parts would slip "
+                         f"past each other: {', '.join(lost)}")
+    return st.Strength(joint, play, play_up, solids=solids)
+
+
 def table(joint, solids=None, play=PLAY, play_up=PLAY_UP):
-    s = st.Strength(joint, play, play_up, solids=solids)
+    s = strong(joint, play, play_up, solids)
     return {p: s.table(p) for p in st.PLASTICS}
 
 
@@ -361,6 +376,33 @@ def scale_for(s, F, M, arm, plastic, share):
         k = np.sqrt(lo * hi)
         lo, hi = (k, hi) if use(k) > share else (lo, k)
     return hi
+
+
+FIXED = {"n", "pins", "slope", "taper", "play", "r"}    # do not grow
+
+
+def enough(a, s, F, M, arm, plastic, share):
+    """The size at which the load is all right: calculated by scaling, then
+    built and calculated again, because the play does not grow."""
+    k = scale_for(s, F, M, arm, plastic, share)
+    given = sizes(a.sizes)
+    base = {n: p.default for n, p in inspect.signature(
+        cat.JOINTS[a.joint]["build"]).parameters.items()
+        if isinstance(p.default, float)}
+    for _ in range(4 if k else 0):
+        new = {n: v if n in FIXED else np.ceil(2 * v * k) / 2
+               for n, v in {**base, **given}.items()}
+        k *= 1.08
+        try:
+            big = strong(cat.build(a.joint, **with_play(a.joint, new, a.play)),
+                         a.play, a.play_up)
+        except ValueError:
+            continue
+        if big.under(F, M, plastic, big.bed.o + arm)["use"] <= share:
+            return "enough with " + " ".join(
+                f"{n}={v:g}" for n, v in new.items()
+                if n in given or n not in FIXED)
+    return "no larger size of this shape found that is enough"
 
 
 # ---------- commands ----------
@@ -499,14 +541,19 @@ def cut(model, name, given, axis, up, at):
         p.body = p.body or p.solid
         if p.name not in joint.proud:
             p.solid = p.solid ^ s
+        if p.name == "a":       # beyond the joint the model is a's or b's,
+            p.solid = p.solid + s.trim_by_plane((-1, 0, 0), -lo)
+        if p.name == "b":       # however wide it is there
+            p.solid = p.solid + s.trim_by_plane((1, 0, 0), hi)
         if p.solid.is_empty():
             raise ValueError(f"the model has no material where {p.name} "
                              "should be")
-    got = Manifold.batch_boolean([p.solid for p in joint.parts],
-                                 OpType.Add).bounding_box()
-    if not np.allclose(np.array(got)[[0, 3]], np.array(
-            s.bounding_box())[[0, 3]], atol=0.01):
-        raise RuntimeError(f"{name} does not reach the ends of the model")
+    left = s - Manifold.batch_boolean([p.solid for p in joint.parts],
+                                      OpType.Add)
+    gone = left.trim_by_plane((-1, 0, 0), -lo).volume() \
+        + left.trim_by_plane((1, 0, 0), hi).volume()
+    if gone > 0.1:
+        raise RuntimeError(f"the cut would lose {gone:.1f} mm3 of the model")
     return joint, dict(w=round(w, 3), h=round(h, 3), **given)
 
 
@@ -557,12 +604,15 @@ def do_coupon(a):
     lying, good = {}, True
     same = with_play(a.joint, {}, 0) == {}      # the keys, in every set
     for i, play in enumerate(plays, 1):
-        up = play + PLAY_UP - PLAY
+        up = a.play_up
         joint = cat.build(a.joint, **with_play(a.joint, given, play))
         solids = c.fitted(joint, play, up)
         found = checks(joint, solids, play, up, a.nozzle,
                        cat.JOINTS[a.joint]["holds"])
         print(f"{i} mark{'s' * (i > 1)}: play {play:g} mm per face")
+        if c.slips(joint, play, up):
+            print("      left out: the joint is too small for this play")
+            continue
         good &= tell([f for f in found if not f[0]] or [(True, "all checks")])
         for p in joint.parts:
             name = f"{i}_play{play:.2f}_{p.name}"
@@ -570,7 +620,7 @@ def do_coupon(a):
                 if draw.is_key(p) and same else marked(
                     solids[p.name], p.up,
                     np.cross(p.held, p.up) if p.end is None else p.end, i)
-    if not good:
+    if not good or not lying:
         return 1
     folder = Path(a.out)
     path = folder / f"{a.name or a.joint + '_fit_test'}.3mf"
@@ -594,7 +644,7 @@ def do_coupon(a):
 def do_strength(a):
     joint, params = used(a.joint, with_play(a.joint, sizes(a.sizes),
                                             a.play))
-    s = st.Strength(joint, a.play, a.play_up)
+    s = strong(joint, a.play, a.play_up)
     load = the_load(joint, a)
     which = st.PLASTICS if a.plastic == "both" else [a.plastic]
     print(f"{a.joint}: " + ", ".join(f"{k}={v:.4g}"
@@ -634,13 +684,8 @@ def do_strength(a):
             print(f"      {', '.join(slip)} would slide out: needs friction "
                   f"{max(slip.values()):.2f}, counted on "
                   f"{st.FRICTION}. Fix it with glue or a stop.")
-        k = scale_for(s, F, M, arm, p, share)
-        if k is None:
-            print("      no larger size of this shape is enough")
-        else:
-            w, h = joint.section
-            print(f"      enough from {k:.2f} times the size: section "
-                  f"{w * k:.1f} x {h * k:.1f} mm")
+        if not ok and not slip:
+            print("      " + enough(a, s, F, M, arm, p, share))
     print(ESTIMATE)
     return 0 if good else 1
 
@@ -659,14 +704,14 @@ def held_twice(a, joint, s, F, M, which):
     print(f"A bar held by this joint at both ends, {span:g} mm free, "
           f"{load:.1f} N in the middle")
     good = True
-    across = abs(joint[joint.load].up @ joint.away) > 0.7
     for p in which:
         out = []
         for what, m in (("joint, ends that cannot turn", turn),
                         ("joint, ends that can turn", 0 * turn)):
             r = s.under(F / 2, m, p)
-            out.append((r["use"], f"{what} ({why(r)})"))
-        bar = st.bar(w, h, across, p)
+            slip = any(v > st.FRICTION for v in r["rub"].values())
+            out.append((np.inf if slip else r["use"], f"{what} ({why(r)})"))
+        bar = st.bar(joint, p)
         side = np.cross(joint.up, joint.away)
         out.append((abs(F @ joint.up) * span / 4 / bar["bend down"]
                     + abs(F @ side) * span / 4 / bar["bend side+"],
@@ -675,7 +720,8 @@ def held_twice(a, joint, s, F, M, which):
         ok = use <= share
         good &= ok
         print(f"{'  ok' if ok else 'FAIL'}  {st.PLASTICS[p]['name']}: "
-              + ("the shape does not hold this load" if np.isinf(use) else
+              + (f"the shape does not hold this load: {what}"
+                 if np.isinf(use) else
                  f"breaks at {1 / use:.1f} times this load, wanted for a "
                  f"{a.time} load: {1 / share:.0f} times. First: {what}"))
     print("How far the bar sags is not calculated. " + ESTIMATE)
@@ -685,7 +731,7 @@ def held_twice(a, joint, s, F, M, which):
 def do_angles(a):
     joint, params = used(a.joint, with_play(a.joint, sizes(a.sizes),
                                             a.play))
-    s = st.Strength(joint, a.play, a.play_up)
+    s = strong(joint, a.play, a.play_up)
     way = {k: f for k, (f, m) in c.cases(joint).items() if k in NEWTON}
     print(f"{a.joint}, force through the middle of the joint, from "
           f"{a.start} (0) to {a.to}: N where it breaks "
@@ -771,8 +817,7 @@ def _page(name):
                 f"`{k}={v:.4g}`" for k, v in params.items())]
     text += [f"- Note: {joint.note}"] if joint.note else []
     text += [f"- Sources: {j['source']}", ""]
-    bar = {p: st.bar(w, h, abs(joint[joint.load].up @ joint.away) > 0.7, p)
-           for p in tab}
+    bar = {p: st.bar(joint, p) for p in tab}
     part = [f"{k} {100 * tab['petg'][k]['holds'] / bar['petg'][k]:.0f} %"
             for k in ("pull", "down", "side+", "bend down", "bend side+",
                       "twist+") if tab["petg"][k]["holds"]]
@@ -858,6 +903,8 @@ def main(argv=None):
     fit(p, True)
     p = add("coupon", do_coupon)
     p.add_argument("--plays", default="0.05,0.10,0.15,0.20")
+    p.add_argument("--play-up", type=float, default=PLAY_UP,
+                   help="as in make, the same in every set")
     p.add_argument("--nozzle", type=float, default=0.4,
                    choices=sorted(NOZZLES))
     p.add_argument("--out", required=True)
@@ -895,6 +942,13 @@ def main(argv=None):
     p = sub.add_parser("docs")
     p.set_defaults(f=do_docs)
     p.add_argument("folder")
+    # "--up -x" and "--force -1,0,0": the minus is not another option
+    words, argv = list(sys.argv[1:] if argv is None else argv), []
+    while words:
+        w = words.pop(0)
+        if w in ("--up", "--force", "--moment", "--at") and words:
+            w += "=" + words.pop(0)
+        argv.append(w)
     a = ap.parse_args(argv)
     try:
         if getattr(a, "joint", None) and a.joint not in cat.JOINTS:
