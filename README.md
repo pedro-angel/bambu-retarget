@@ -73,7 +73,7 @@ Each stage records the commit it ran with (`tool_version`), and `slice` the slic
 
 ## Development
 
-`make test` (unit tests, about six minutes), `make validate` (manifest), `make test-e2e E2E_JOB=<project>/models/<name>/job.toml` (retarget, slice and verify a real job; needs BambuStudio).
+`make test` (unit tests, about seven minutes), `make validate` (manifest), `make test-e2e E2E_JOB=<project>/models/<name>/job.toml` (retarget, slice and verify a real job; needs BambuStudio).
 
 ## Scope and limits
 
