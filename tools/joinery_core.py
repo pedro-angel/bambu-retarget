@@ -73,7 +73,8 @@ class Part:
     name: str
     solid: Manifold
     up: np.ndarray                      # this direction points up when printed
-    end: np.ndarray | None = None       # towards the rest of the member
+    # towards the rest of the member; None: a key, or a bar held at both ends
+    end: np.ndarray | None = None
     held: np.ndarray | None = None      # a key: the way out only friction shuts
     body: Manifold | None = None        # the room it takes, if more than itself
 
@@ -82,7 +83,7 @@ class Part:
 class Joint:
     """Parts in male order: a part is cut by those before it."""
     parts: list
-    ground: str                         # the member that stands still
+    ground: str | tuple                 # the member or members held still
     load: str                           # the member that is loaded
     away: np.ndarray                    # from the joint along `load`
     up: np.ndarray                      # "up" of the load cases
@@ -100,6 +101,13 @@ class Joint:
     @property
     def names(self):
         return [p.name for p in self.parts]
+
+
+def grounds(joint):
+    """Which parts are held still, as places in the list of parts."""
+    g = joint.ground
+    return [joint.names.index(k) for k in ((g,) if isinstance(g, str)
+                                           else g)]
 
 
 # ---------- mesh helpers ----------
@@ -311,8 +319,7 @@ class Freedom:
                 rows.append(r)
         self.A = np.unique(np.round(rows, 9), axis=0)
         self.n = n
-        g = joint.names.index(joint.ground)
-        fixed = [6 * g + k for k in range(6)]
+        fixed = [6 * g + k for g in grounds(joint) for k in range(6)]
         self.stay = []
         for k, p in enumerate(joint.parts):
             if p.held is not None and keys_stay:

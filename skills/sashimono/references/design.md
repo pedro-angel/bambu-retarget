@@ -14,6 +14,9 @@ Copy [../examples/box.py](../examples/box.py). The steps:
 2. Build each joint with the size of the bars: `build("ari-gumi", t=6, h=40)`.
 3. Say where it goes: `place(origin, x=, y=, z=)` gives the joint's origin and the directions of its axes in the design. A mirrored set is allowed: that is the opposite corner. Read the joint's axes from its drawing.
 4. `compose(...)` cuts them in. `apart` is the way the design comes apart, first step first: a list of `(names, [moves])`. Keys are called after the number of their joint: `pin1_2` is `pin1` of the second one.
+   Two things to know:
+   - The joint's ends replace the bars there. Give the joint a `stub` that stays inside its bars, or it adds material.
+   - `ground` may name several bars, for example both posts of a frame. A bar that is held at both ends gets no `end=`; then it is calculated along its whole length for a load in its middle.
 5. `sashimono.checks(...)`, then `Strength(...).under(force, moment, plastic, at)` in N, N mm and mm, then `sashimono.write_all(...)`.
 
 `compose` refuses a joint whose part would be printed on another side than its bar: turn the joint or choose another one.

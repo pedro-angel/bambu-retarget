@@ -31,11 +31,15 @@ def view(towards, up=c.Z):
 VIEWS = {"front": view(-c.Y), "top": np.eye(3), "side": view(c.X)}
 
 
+def is_key(part):
+    return part.end is None and part.held is not None
+
+
 def colours(joint):
     """Members in order of name, keys in red."""
-    names = sorted(p.name for p in joint.parts if p.end is not None)
+    names = sorted(p.name for p in joint.parts if not is_key(p))
     return {p.name: MEMBERS[names.index(p.name) % len(MEMBERS)]
-            if p.end is not None else KEY for p in joint.parts}
+            if not is_key(p) else KEY for p in joint.parts}
 
 
 def _shade(base, n):
@@ -223,15 +227,16 @@ def lanes(dims, name):
     return sum(1 for d in dims if _place(d) == name)
 
 
-WORDS = {(1, 0, 0): "+x", (-1, 0, 0): "-x", (0, 1, 0): "+y", (0, -1, 0): "-y",
-         (0, 0, 1): "up (+z)", (0, 0, -1): "down (-z)"}
+WORDS = {(1, 0, 0): "towards +x", (-1, 0, 0): "towards -x",
+         (0, 1, 0): "towards +y", (0, -1, 0): "towards -y",
+         (0, 0, 1): "up, +z", (0, 0, -1): "down, -z"}
 
 
 def order(joint):
     """Assembly in words, first step first."""
     still = next(k for k in joint.names
                  if not any(k in names for names, _ in joint.apart))
-    out = [f"{still} stands still"]
+    out = [f"{still} stays"]
     for names, path in joint.apart[::-1]:
         legs = []
         for leg in path[::-1]:
@@ -240,7 +245,9 @@ def order(joint):
             word = WORDS.get(tuple(int(round(v)) for v in leg / size),
                              str(np.round(leg / size, 2).tolist()))
             legs.append(word)
-        out.append(f"{' and '.join(names)}: {', then '.join(legs)}")
+        out.append(f"{' and '.join(names)} "
+                   f"{'move' if len(names) > 1 else 'moves'} "
+                   f"{', then '.join(legs)}")
     return out
 
 
@@ -267,6 +274,13 @@ def blueprint(joint, solids, title, lines=()):
                        y + 12 + (high + (hi - lo)[1] * k) / 2 + lo[1] * k])
         draw(sh, solid, iso, at, k, tint)
         x += (hi - lo)[0] * k + margin
+    # the axes, small, in the corner at the top right
+    for a, n in ((c.X, "x"), (c.Y, "y"), (c.Z, "z")):
+        o = np.array([width - 62, 58])
+        t = o + (iso @ a)[:2] * [30, -30]
+        sh.line(o, t, stroke=INK, stroke_width=1.4)
+        e = o + (iso @ a)[:2] * [40, -40]
+        sh.text(e[0], e[1] + 4, n, 13, "middle", bold=True)
     y += high + 44
     # 2. three views
     box = {n: bounds(nominal, R) for n, R in VIEWS.items()}
@@ -279,14 +293,14 @@ def blueprint(joint, solids, title, lines=()):
     x = margin
     for n, R in VIEWS.items():
         lo, hi = box[n]
-        sh.text(x, y, {"front": "from the front (x, z)",
-                       "top": "from above (x, y)",
-                       "side": "from the end (y, z)"}[n], 12, ink="#666")
+        sh.text(x, y, {"front": "front (x, z)",
+                       "top": "above (x, y)",
+                       "side": "end (y, z)"}[n], 12, ink="#666")
         at = np.array([x - lo[0] * k, y + 14 + high + lo[1] * k])
         draw(sh, nominal, R, at, k, tint, hidden=True)
         dimensions(sh, [d for d in joint.dims if _place(d) == n], R, at, k,
                    lo, hi)
-        x += size[n][0] * k + room[n]
+        x += max(size[n][0] * k + room[n], 80)
     y += high + 46
     # 3. on the plate
     lying = {p.name: c.on_plate(solids[p.name], p.up) for p in joint.parts}
@@ -309,4 +323,23 @@ def blueprint(joint, solids, title, lines=()):
         sh.text(margin, y, s, 13)
         y += 19
     sh.w, sh.h = width, y + 6
+    return sh.svg()
+
+
+def overview(items, columns=4, cell=240):
+    """All joints taken apart on one sheet. items: [(name, kanji, joint)]."""
+    sh = Sheet()
+    iso = view(ISO)
+    for i, (name, kanji, joint) in enumerate(items):
+        x, y = (i % columns) * cell, (i // columns) * (cell + 26)
+        apart = exploded(joint, {p.name: p.solid for p in joint.parts})
+        lo, hi = bounds(apart, iso)
+        k = (cell - 34) / max(hi - lo)
+        mid = (lo + hi) / 2
+        draw(sh, apart, iso, np.array([x + cell / 2 - mid[0] * k,
+                                       y + cell / 2 + mid[1] * k]), k,
+             colours(joint))
+        sh.text(x + cell / 2, y + cell + 8, f"{kanji}  {name}", 12, "middle")
+    sh.w = columns * cell
+    sh.h = -(-len(items) // columns) * (cell + 26)
     return sh.svg()

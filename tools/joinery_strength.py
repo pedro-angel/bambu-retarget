@@ -92,7 +92,7 @@ class Bed:
         R[k, 6 * self.J[:, None] + np.arange(6)] = w
         R[k, 6 * self.I[:, None] + np.arange(6)] = -w
         self.R = R                          # opening of the gap at a point
-        self.g = joint.names.index(joint.ground)
+        self.g = c.grounds(joint)
 
     def solve(self, force, moment, at=None, gone=None):
         """Forces on the points (along N, on part J) for a load on the
@@ -111,7 +111,8 @@ class Bed:
             k = np.where(gone, 0.0, k)
         soft = 1e-7                         # keeps the matrix regular
         stiff = np.full(6 * self.n, soft)
-        stiff[6 * self.g:6 * self.g + 6] = 1e3
+        for g in self.g:
+            stiff[6 * g:6 * g + 6] = 1e3
         K0 = np.diag(stiff)
         stay = []
         for i, p in enumerate(j.parts):
@@ -134,12 +135,12 @@ class Bed:
             new = np.linalg.solve(K0 + (Ra * k[on, None]).T @ Ra, F)
             step, t = new - u, 1.0
             en = energy(new)
-            while en > e + 1e-15 and t > 1e-6:      # convex: halve the step
+            while en > e + 1e-11 * abs(e) and t > 1e-6:      # convex: halve the step
                 t /= 2
                 en = energy(u + t * step)
             u, e = u + t * step, min(e, en)
             now = self.R @ u < 0
-            if t == 1.0 and np.array_equal(now, on):
+            if t <= 1e-6 or t == 1.0 and np.array_equal(now, on):
                 break
             on = now
         # a motion the faces leave open ends up on the soft springs

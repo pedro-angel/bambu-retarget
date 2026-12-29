@@ -75,7 +75,7 @@ Bending in a cut is held against the lower tensile value, not the bending one. B
 
 For one shape at k times the size, forces grow with k² and moments with k³. For other proportions run `table`.
 
-A bar that is held at both ends in a design made with `compose` is calculated as if the load came in at the end named in `end=`. That is on the safe side for a load in between.
+`--between` calculates a bar with the same joint at both ends and the load F in its middle, for a free length L: once with ends that cannot turn (each joint gets F/2 and F·L/8), once with ends that can (the middle of the bar gets F·L/4). The worse one counts.
 
 ## Improving it with a print
 

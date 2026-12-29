@@ -93,10 +93,10 @@ Of an uncut bar: pull 4 %, side+ 7 %, bend down 29 %, bend side+ 13 %, twist+ 9 
 | side+ | 899 N | 300 | 150 | 1450 N | 483 | 242 | bending of a |
 | side- | 899 N | 300 | 150 | 1450 N | 483 | 242 | bending of a |
 | bend down | 11.1 N m | 3.69 | 1.85 | 17.9 N m | 5.96 | 2.98 | torsion of a |
-| bend up | 17.4 N m | 5.8 | 2.9 | 24.4 N m | 8.14 | 4.07 | bending of a |
+| bend up | 17.4 N m | 5.8 | 2.9 | 24.4 N m | 8.14 | 4.07 | PLA: bending of a; PETG: torsion of key2, between layers |
 | bend side+ | 9.86 N m | 3.29 | 1.64 | 15.9 N m | 5.3 | 2.65 | bending of a |
 | bend side- | 9.87 N m | 3.29 | 1.64 | 15.9 N m | 5.31 | 2.65 | bending of a |
-| twist+ | 11.1 N m | 3.71 | 1.85 | 17.7 N m | 5.89 | 2.94 | torsion of a |
+| twist+ | 11.1 N m | 3.71 | 1.85 | 17.7 N m | 5.89 | 2.94 | PLA: torsion of a; PETG: crushing of b |
 | twist- | 9.61 N m | 3.2 | 1.6 | 15.5 N m | 5.17 | 2.58 | torsion of a |
 
 Of an uncut bar: pull 6 %, down 15 %, side+ 13 %, bend down 18 %, bend side+ 11 %, twist+ 21 %
@@ -172,8 +172,8 @@ Of an uncut bar: pull 5 %, side+ 14 %, bend down 36 %, bend side+ 19 %, twist+ 1
 | bend up | 12 N m | 4.01 | 2 | 19.4 N m | 6.46 | 3.23 | torsion of a |
 | bend side+ | 2.07 N m | 0.69 | 0.345 | 3.34 N m | 1.11 | 0.556 | bending of a |
 | bend side- | 6.43 N m | 2.14 | 1.07 | 10.4 N m | 3.46 | 1.73 | bending of a |
-| twist+ | 17 N m | 5.67 | 2.84 | 21.8 N m | 7.27 | 3.64 | torsion of b |
-| twist- | 19.4 N m | 6.46 | 3.23 | 21.8 N m | 7.27 | 3.64 | torsion of b |
+| twist+ | 17 N m | 5.67 | 2.84 | 21.8 N m | 7.27 | 3.64 | PLA: torsion of b; PETG: torsion of b, between layers |
+| twist- | 19.4 N m | 6.46 | 3.23 | 21.8 N m | 7.27 | 3.64 | PLA: torsion of b; PETG: torsion of b, between layers |
 
 Of an uncut bar: pull 4 %, down 0 %, side+ 10 %, bend down 34 %, bend side+ 1 %, twist+ 38 %
 
@@ -201,7 +201,7 @@ Of an uncut bar: pull 6 %, down 31 %, side+ 14 %, bend down 29 %, bend side+ 17 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
 | pull | 749 N | 250 | 125 | 1210 N | 402 | 201 | bending of wedge |
-| push | 6530 N | 2180 | 1090 | 9850 N | 3280 | 1640 | bending of a |
+| push | 6530 N | 2180 | 1090 | 9850 N | 3280 | 1640 | PLA: bending of a; PETG: crushing of a |
 | up | 780 N | 260 | 130 | 1260 N | 419 | 210 | bending of b |
 | down | 748 N | 249 | 125 | 1210 N | 402 | 201 | bending of b |
 | side+ | 624 N | 208 | 104 | 1010 N | 336 | 168 | bending of b |
@@ -219,16 +219,16 @@ Of an uncut bar: pull 7 %, down 17 %, side+ 15 %, bend down 24 %, bend side+ 47 
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
-| pull | 1070 N | 355 | 178 | 1520 N | 507 | 254 | shear of pin |
-| push | 6020 N | 2010 | 1000 | 8290 N | 2760 | 1380 | bending of a |
+| pull | 1070 N | 355 | 178 | 1520 N | 507 | 254 | PLA: shear of pin; PETG: crushing of a |
+| push | 6020 N | 2010 | 1000 | 8290 N | 2760 | 1380 | PLA: bending of a; PETG: crushing of a |
 | up | 1560 N | 521 | 260 | 2520 N | 840 | 420 | bending of b |
 | down | 1560 N | 521 | 260 | 2520 N | 840 | 420 | bending of b |
 | side+ | 990 N | 330 | 165 | 1600 N | 533 | 266 | bending of b |
 | side- | 990 N | 330 | 165 | 1600 N | 533 | 266 | bending of b |
 | bend down | 28.1 N m | 9.38 | 4.69 | 45.4 N m | 15.1 | 7.57 | bending of b |
 | bend up | 28.1 N m | 9.38 | 4.69 | 45.4 N m | 15.1 | 7.57 | bending of b |
-| bend side+ | 14.9 N m | 4.95 | 2.48 | 23.6 N m | 7.86 | 3.93 | bending of b |
-| bend side- | 14.9 N m | 4.95 | 2.48 | 23.6 N m | 7.86 | 3.93 | bending of b |
+| bend side+ | 14.9 N m | 4.95 | 2.48 | 23.6 N m | 7.86 | 3.93 | PLA: bending of b; PETG: crushing of a |
+| bend side- | 14.9 N m | 4.95 | 2.48 | 23.6 N m | 7.86 | 3.93 | PLA: bending of b; PETG: crushing of a |
 | twist+ | 13.4 N m | 4.48 | 2.24 | 21.7 N m | 7.22 | 3.61 | torsion of b |
 | twist- | 13.4 N m | 4.48 | 2.24 | 21.7 N m | 7.22 | 3.61 | torsion of b |
 
@@ -297,8 +297,8 @@ Of an uncut bar: down 23 %, bend down 26 %, twist+ 24 %
 |---|---|---|---|---|---|---|---|
 | pull | 456 N | 152 | 76 | 736 N | 245 | 123 | bending of a |
 | push | 1550 N | 516 | 258 | 2500 N | 833 | 416 | bending of b |
-| up | 951 N | 317 | 159 | 1530 N | 511 | 256 | bending of b |
-| down | 946 N | 315 | 158 | 1530 N | 509 | 254 | bending of b |
+| up | 1350 N | 451 | 226 | 2180 N | 727 | 364 | bending of b |
+| down | 1360 N | 455 | 227 | 2200 N | 733 | 367 | bending of b |
 | side+ | 1520 N | 508 | 254 | 2460 N | 820 | 410 | bending of a |
 | side- | free | free | free | free | free | free | not held |
 | bend down | 11.4 N m | 3.82 | 1.91 | 18.5 N m | 6.16 | 3.08 | bending of a |
@@ -308,13 +308,13 @@ Of an uncut bar: down 23 %, bend down 26 %, twist+ 24 %
 | twist+ | 3.5 N m | 1.17 | 0.583 | 5.64 N m | 1.88 | 0.94 | bending of b |
 | twist- | 3.55 N m | 1.18 | 0.592 | 5.73 N m | 1.91 | 0.955 | bending of b |
 
-Of an uncut bar: pull 3 %, down 17 %, side+ 27 %, bend down 58 %, bend side+ 1 %, twist+ 16 %
+Of an uncut bar: pull 3 %, down 24 %, side+ 27 %, bend down 58 %, bend side+ 1 %, twist+ 16 %
 
 ## kakushi-ari, section 60 x 8 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
-| pull | 2200 N | 734 | 367 | 3260 N | 1090 | 544 | bending of b |
+| pull | 2200 N | 734 | 367 | 3260 N | 1090 | 544 | PLA: bending of b; PETG: crushing of b |
 | push | 2200 N | 734 | 367 | 3550 N | 1180 | 592 | bending of b |
 | up | 2780 N | 926 | 463 | 4480 N | 1490 | 747 | shear of b |
 | down | 2780 N | 926 | 463 | 4480 N | 1490 | 747 | shear of b |
@@ -322,10 +322,10 @@ Of an uncut bar: pull 3 %, down 17 %, side+ 27 %, bend down 58 %, bend side+ 1 %
 | side- | free | free | free | free | free | free | not held |
 | bend down | 11.9 N m | 3.96 | 1.98 | 19.2 N m | 6.39 | 3.2 | torsion of b |
 | bend up | 11.9 N m | 3.96 | 1.98 | 19.2 N m | 6.39 | 3.2 | torsion of b |
-| bend side+ | 8.92 N m | 2.97 | 1.49 | 10.1 N m | 3.36 | 1.68 | bending of b |
+| bend side+ | 8.92 N m | 2.97 | 1.49 | 10.1 N m | 3.36 | 1.68 | PLA: bending of b; PETG: crushing of b |
 | bend side- | 9.95 N m | 3.32 | 1.66 | 10.1 N m | 3.36 | 1.68 | crushing of b |
-| twist+ | 9.64 N m | 3.21 | 1.61 | 14.4 N m | 4.8 | 2.4 | shear of b |
-| twist- | 9.64 N m | 3.21 | 1.61 | 14.4 N m | 4.8 | 2.4 | shear of b |
+| twist+ | 9.64 N m | 3.21 | 1.61 | 14.4 N m | 4.8 | 2.4 | PLA: shear of b; PETG: crushing of b |
+| twist- | 9.64 N m | 3.21 | 1.61 | 14.4 N m | 4.8 | 2.4 | PLA: shear of b; PETG: crushing of b |
 
 Of an uncut bar: pull 14 %, down 49 %, side+ 39 %, bend down 60 %, bend side+ 4 %, twist+ 42 %
 
@@ -357,7 +357,7 @@ Of an uncut bar: pull 3 %, down 7 %, side+ 9 %, bend down 10 %, bend side+ 8 %, 
 | up | free | free | free | free | free | free | not held |
 | down | 1160 N | 388 | 194 | 1210 N | 402 | 201 | bending of b, between layers |
 | side+ | 1150 N | 384 | 192 | 1190 N | 397 | 199 | shear of a, between layers |
-| side- | 1180 N | 392 | 196 | 1210 N | 402 | 201 | shear of a, between layers |
+| side- | 1180 N | 392 | 196 | 1210 N | 402 | 201 | PLA: shear of a, between layers; PETG: crushing of b |
 | bend down | 6.95 N m | 2.32 | 1.16 | 7.2 N m | 2.4 | 1.2 | bending of a, between layers |
 | bend up | 8.75 N m | 2.92 | 1.46 | 9.06 N m | 3.02 | 1.51 | bending of a, between layers |
 | bend side+ | 7.05 N m | 2.35 | 1.18 | 7.31 N m | 2.44 | 1.22 | torsion of a, between layers |

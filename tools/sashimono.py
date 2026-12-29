@@ -31,7 +31,7 @@ from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
 import numpy as np
-from manifold3d import Manifold, ManifoldError, Mesh64
+from manifold3d import Manifold, ManifoldError, Mesh64, OpType
 
 import joinery_catalog as cat
 import joinery_core as c
@@ -65,6 +65,13 @@ def sizes(words, many=False):
         vals = [int(x) if k in ("n", "pins") else x for x in vals]
         out[k] = vals if many else vals[0]
     return out
+
+
+def with_play(name, given, play):
+    """A joint whose keys take up the play has to know it."""
+    if "play" in inspect.signature(cat.JOINTS[name]["build"]).parameters:
+        return {"play": play, **given}
+    return given
 
 
 def used(name, given):
@@ -113,8 +120,8 @@ def checks(joint, solids, play, play_up, nozzle=0.4, holds=None):
     low = min(gaps, key=gaps.get)
     lo, hi = min(play, play_up), max(play, play_up)
     say(all(lo - 0.005 <= g <= hi + 0.005 for g in gaps.values()),
-        f"play {min(gaps.values()):.2f} to {max(gaps.values()):.2f} mm "
-        f"(closest: {low})")
+        f"play {play:g} mm per face, {play_up:g} where a face looks up or "
+        f"down on the plate; closest parts: {low}, {gaps[low]:.2f} mm")
     held = set(c.Freedom(joint, patches).held())
     if holds is None:
         say(held, f"the shape holds: {', '.join(held) or 'nothing'}")
@@ -298,8 +305,10 @@ def rows(tab):
             cells += ["free"] * 3 if h == 0 else \
                 [f"{figure(h)} {unit}"] + [figure(h * st.ADVICE[a])
                                            for a in ("short", "lasting")]
-        r = tab[next(iter(tab))][k]
-        out.append(f"| {k} | " + " | ".join(cells) + f" | {why(r)} |")
+        causes = {p: why(tab[p][k]) for p in tab}
+        cause = "; ".join(f"{p.upper()}: {w}" for p, w in causes.items()) \
+            if len(set(causes.values())) > 1 else next(iter(causes.values()))
+        out.append(f"| {k} | " + " | ".join(cells) + f" | {cause} |")
     return out
 
 
@@ -378,6 +387,10 @@ def do_show(a):
         print("Note:", joint.note)
     print("Assembly:", "; ".join(draw.order(joint)))
     print("Sizes (mm):", ", ".join(f"{k}={v:.4g}" for k, v in all_.items()))
+    rest = [k for k in inspect.signature(j["build"]).parameters
+            if k not in all_]
+    print("Can also be set:", ", ".join(rest),
+          "(stub: length of the members beyond the joint)")
     print("Sources:", j["source"], "(references/sources.md of the skill)")
     return 0
 
@@ -415,8 +428,22 @@ def deliver(a, joint, solids, title, params, holds):
 
 
 def do_make(a):
-    joint, params = used(a.joint, sizes(a.sizes))
+    given = with_play(a.joint, sizes(a.sizes), a.play)
+    joint, params = used(a.joint, given)
     j = cat.JOINTS[a.joint]
+    if a.total:
+        if j["kind"] != "splice" or "stub" in given:
+            raise Wrong("--total is for a splice without stub=")
+
+        def span(joint):
+            b = np.array([p.solid.bounding_box() for p in joint.parts])
+            return b[:, 3].max() - b[:, 0].min()
+        one, two = (span(cat.build(a.joint, **given, stub=s))
+                    for s in (1000.0, 1001.0))
+        stub = 1000 + (a.total - one) / (two - one)
+        if stub < 5:
+            raise ValueError(f"the joint alone is longer than {a.total:g}")
+        joint, params = used(a.joint, dict(given, stub=round(stub, 3)))
     return deliver(a, joint, c.fitted(joint, a.play, a.play_up),
                    f"{j['kanji']} {a.joint}: {j['english']}", params,
                    j["holds"])
@@ -475,12 +502,18 @@ def cut(model, name, given, axis, up, at):
         if p.solid.is_empty():
             raise ValueError(f"the model has no material where {p.name} "
                              "should be")
+    got = Manifold.batch_boolean([p.solid for p in joint.parts],
+                                 OpType.Add).bounding_box()
+    if not np.allclose(np.array(got)[[0, 3]], np.array(
+            s.bounding_box())[[0, 3]], atol=0.01):
+        raise RuntimeError(f"{name} does not reach the ends of the model")
     return joint, dict(w=round(w, 3), h=round(h, 3), **given)
 
 
 def do_cut(a):
     model = read_model(a.model)
-    joint, params = cut(model, a.joint, sizes(a.sizes), AXES[a.axis],
+    joint, params = cut(model, a.joint, with_play(
+        a.joint, sizes(a.sizes), a.play), AXES[a.axis],
                            AXES[a.up], a.at)
     params.update(model=Path(a.model).name, axis=a.axis, up=a.up, at=a.at)
     j = cat.JOINTS[a.joint]
@@ -521,10 +554,11 @@ def marked(solid, up, end, n):
 def do_coupon(a):
     given = sizes(a.sizes)
     plays = [float(x) for x in a.plays.split(",")]
-    joint, params = used(a.joint, given)
     lying, good = {}, True
+    same = with_play(a.joint, {}, 0) == {}      # the keys, in every set
     for i, play in enumerate(plays, 1):
         up = play + PLAY_UP - PLAY
+        joint = cat.build(a.joint, **with_play(a.joint, given, play))
         solids = c.fitted(joint, play, up)
         found = checks(joint, solids, play, up, a.nozzle,
                        cat.JOINTS[a.joint]["holds"])
@@ -533,7 +567,9 @@ def do_coupon(a):
         for p in joint.parts:
             name = f"{i}_play{play:.2f}_{p.name}"
             lying[name] = c.on_plate(solids[p.name], p.up) \
-                if p.end is None else marked(solids[p.name], p.up, p.end, i)
+                if draw.is_key(p) and same else marked(
+                    solids[p.name], p.up,
+                    np.cross(p.held, p.up) if p.end is None else p.end, i)
     if not good:
         return 1
     folder = Path(a.out)
@@ -546,22 +582,30 @@ def do_coupon(a):
     write_stl(path.with_suffix(".stl"), [
         s.translate((*(packed(lying)[k]), 0)) for k, s in lying.items()])
     print(f"\n      {path}\n      {path.with_suffix('.stl')}")
-    print("Keys carry no marks: they are the same in every set. Take the "
-          "smallest play that closes by hand and give it to make as --play.")
+    grams = sum(s.volume() for s in lying.values()) * 1.25e-3
+    print(f"{len(lying)} parts, about {grams:.0f} g solid; smaller sizes or "
+          "a short stub save plastic, the play is the same.")
+    if same and any(map(draw.is_key, joint.parts)):
+        print("Keys carry no marks: they are the same in every set.")
+    print("Take the smallest play that closes by hand and give it to make as --play.")
     return 0
 
 
 def do_strength(a):
-    joint, params = used(a.joint, sizes(a.sizes))
+    joint, params = used(a.joint, with_play(a.joint, sizes(a.sizes),
+                                            a.play))
     s = st.Strength(joint, a.play, a.play_up)
     load = the_load(joint, a)
+    which = st.PLASTICS if a.plastic == "both" else [a.plastic]
     print(f"{a.joint}: " + ", ".join(f"{k}={v:.4g}"
                                      for k, v in params.items()))
     if load is None:
-        print("\n".join(rows({p: s.table(p) for p in st.PLASTICS})))
+        print("\n".join(rows({p: s.table(p) for p in which})))
         print("\n" + ESTIMATE)
         return 0
     F, M = load
+    if a.between:
+        return held_twice(a, joint, s, F, M, which)
     arm = joint.away * a.arm
     at = s.bed.o + arm
     if a.at:
@@ -572,7 +616,7 @@ def do_strength(a):
           f"{np.round(F, 1).tolist()} N at {np.round(at, 1).tolist()} mm, "
           f"moment {np.round(M / 1000, 2).tolist()} N m")
     good = True
-    for p in st.PLASTICS if a.plastic == "both" else [a.plastic]:
+    for p in which:
         r = s.under(F, M, p, at)
         name = st.PLASTICS[p]["name"]
         if np.isinf(r["use"]):
@@ -601,8 +645,46 @@ def do_strength(a):
     return 0 if good else 1
 
 
+def held_twice(a, joint, s, F, M, which):
+    """A bar with this joint at both ends and the load in its middle."""
+    if np.any(M) or a.arm or a.at or abs(F @ joint.away) > 1e-9:
+        raise Wrong("--between takes only --weight, --side or a --force "
+                    "across the bar")
+    span, load = a.between, float(np.linalg.norm(F))
+    # an end that cannot turn gets F L / 8, one that can turn leaves F L / 4
+    # to the middle of the bar; the real one lies between them
+    turn = np.cross(joint.away, F / 2) * span / 4
+    w, h = joint.section
+    share = st.ADVICE[a.time]
+    print(f"A bar held by this joint at both ends, {span:g} mm free, "
+          f"{load:.1f} N in the middle")
+    good = True
+    across = abs(joint[joint.load].up @ joint.away) > 0.7
+    for p in which:
+        out = []
+        for what, m in (("joint, ends that cannot turn", turn),
+                        ("joint, ends that can turn", 0 * turn)):
+            r = s.under(F / 2, m, p)
+            out.append((r["use"], f"{what} ({why(r)})"))
+        bar = st.bar(w, h, across, p)
+        side = np.cross(joint.up, joint.away)
+        out.append((abs(F @ joint.up) * span / 4 / bar["bend down"]
+                    + abs(F @ side) * span / 4 / bar["bend side+"],
+                    f"the bar itself, {w:g} x {h:g} mm, in its middle"))
+        use, what = max(out)
+        ok = use <= share
+        good &= ok
+        print(f"{'  ok' if ok else 'FAIL'}  {st.PLASTICS[p]['name']}: "
+              + ("the shape does not hold this load" if np.isinf(use) else
+                 f"breaks at {1 / use:.1f} times this load, wanted for a "
+                 f"{a.time} load: {1 / share:.0f} times. First: {what}"))
+    print("How far the bar sags is not calculated. " + ESTIMATE)
+    return 0 if good else 1
+
+
 def do_angles(a):
-    joint, params = used(a.joint, sizes(a.sizes))
+    joint, params = used(a.joint, with_play(a.joint, sizes(a.sizes),
+                                            a.play))
     s = st.Strength(joint, a.play, a.play_up)
     way = {k: f for k, (f, m) in c.cases(joint).items() if k in NEWTON}
     print(f"{a.joint}, force through the middle of the joint, from "
@@ -629,7 +711,7 @@ def do_angles(a):
 def _one(job):
     name, given, play, play_up = job
     try:
-        return table(cat.build(name, **given), None, play, play_up)
+        return table(cat.build(name, **with_play(name, given, play)), None, play, play_up)
     except ValueError as e:
         return str(e)
 
@@ -710,10 +792,12 @@ def do_docs(a):
     (root / "references").mkdir(exist_ok=True)
     for name, sheet, _, _ in pages:
         (root / "blueprints" / f"{name}.svg").write_text(sheet)
+    (root / "blueprints" / "overview.svg").write_text(draw.overview(
+        [(n, j["kanji"], cat.build(n)) for n, j in cat.JOINTS.items()], 5))
     made = ("Written by `bambu-retarget sashimono docs`; change the tools, "
             "not this file.\n\n")
     (root / "references" / "catalog.md").write_text(
-        "# The joints\n\n" + made + "Parts, axes and load names: "
+        "# The joints\n\n![All joints](../blueprints/overview.svg)\n\n" + made + "Parts, axes and load names: "
         "[strength.md](strength.md).\n\n"
         + "\n".join(p[2] for p in pages))
     (root / "references" / "strength-tables.md").write_text(
@@ -754,7 +838,10 @@ def main(argv=None):
             p.add_argument("--name", help="start of the file names")
     add("list", do_list, False)
     add("show", do_show)
-    fit(add("make", do_make), True)
+    p = add("make", do_make)
+    fit(p, True)
+    p.add_argument("--total", type=float, help="a splice: length of the "
+                   "whole bar, the joint in the middle")
     p = sub.add_parser("cut")
     p.set_defaults(f=do_cut)
     p.add_argument("model", help="closed STL or 3MF, mm")
@@ -788,6 +875,9 @@ def main(argv=None):
         p.add_argument(f"--{o}", type=float, default=0.0, help=t)
     p.add_argument("--arm", type=float, default=0.0, help="mm from the "
                    "middle of the joint to where the forces act")
+    p.add_argument("--between", type=float, metavar="MM", help="a bar with "
+                   "this joint at both ends, the load in its middle: the "
+                   "free length")
     p.add_argument("--force", help="x,y,z in N, in the joint's axes")
     p.add_argument("--moment", help="x,y,z in N m")
     p.add_argument("--at", help="x,y,z in mm where the forces act")

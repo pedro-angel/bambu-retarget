@@ -59,7 +59,7 @@ bambu-retarget sashimono cut bar.stl kanawa-tsugi --axis x --up z --at 120 --out
 bambu-retarget sashimono strength oire-ari-kake --weight 5 --arm 150   # kg, mm
 ```
 
-![Splice with draw keys](skills/sashimono/blueprints/sao-shachi-tsugi.svg)
+![The catalog: 19 joints taken apart](skills/sashimono/blueprints/overview.svg)
 
 In Claude Code, ask for a joint and the `sashimono` skill does the rest. A joint is written only if every part is closed, the play is right on every face, the shape holds what the catalog says, the parts go together without collision and print without supports.
 

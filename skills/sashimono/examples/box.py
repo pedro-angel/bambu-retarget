@@ -28,12 +28,13 @@ PLAY, PLAY_UP = 0.10, 0.20
 
 def design():
     w, d, t = WIDTH / 2, DEPTH / 2, BOARD
-    # every board lies on its outer face when printed
+    # every board lies on its outer face when printed; no `end=`, because
+    # each one is held at both ends
     bars = [
-        c.Part("back", c.box(-w, w, d - t, d, 0, HEIGHT), -c.Y, end=c.X),
-        c.Part("front", c.box(-w, w, -d, t - d, 0, HEIGHT), c.Y, end=c.X),
-        c.Part("right", c.box(w - t, w, -d, d, 0, HEIGHT), -c.X, end=c.Y),
-        c.Part("left", c.box(-w, t - w, -d, d, 0, HEIGHT), c.X, end=c.Y)]
+        c.Part("back", c.box(-w, w, d - t, d, 0, HEIGHT), -c.Y),
+        c.Part("front", c.box(-w, w, -d, t - d, 0, HEIGHT), c.Y),
+        c.Part("right", c.box(w - t, w, -d, d, 0, HEIGHT), -c.X),
+        c.Part("left", c.box(-w, t - w, -d, d, 0, HEIGHT), c.X)]
     corner = build("ari-gumi", t=t, h=HEIGHT)
     placed = [(corner, c.place((sx * (w - t), sy * (d - t), 0),
                                x=sx * c.X, y=sy * c.Y),
@@ -41,7 +42,7 @@ def design():
                 "b": "right" if sx > 0 else "left"})
               for sx in (1, -1) for sy in (1, -1)]
     return c.compose(
-        bars, placed, ground="right", load="left", away=-c.X, up=c.Z,
+        bars, placed, ground=("back", "front"), load="left", away=-c.X, up=c.Z,
         apart=[(["back"], [(0, t + 5, 0)]), (["front"], [(0, -t - 5, 0)]),
                (["left"], [(-10, 0, 0)])], play=PLAY, play_up=PLAY_UP)
 
@@ -52,9 +53,12 @@ def main(folder):
         return 1
     s = strength.Strength(box, solids=parts, cell=0.8)
     for plastic in strength.PLASTICS:
-        r = s.under(c.X * -100, c.X * 0, plastic)       # N, N mm
-        print(f"      {plastic}: the left board pulled off with "
-              f"{100 / r['use']:.0f} N, {sashimono.why(r)} (calculated)")
+        # force in N, moment in N mm, and where the force acts
+        r = s.under(c.X * -100, c.X * 0, plastic, (-WIDTH / 2, 0, HEIGHT / 2))
+        breaks = 100 / r["use"]
+        print(f"      {plastic}: the left board, pulled outwards in its "
+              f"middle, breaks at {breaks:.0f} N ({sashimono.why(r)}); "
+              f"lasting: {breaks * strength.ADVICE['lasting']:.0f} N")
     sashimono.write_all(folder, "box", box, parts, "Box with ari-gumi "
                         "corners", {"basis": sashimono.ESTIMATE}, [])
     return 0

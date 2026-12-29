@@ -14,7 +14,7 @@ Written for a Bambu Lab A1. What has a source or a measurement says so; the rest
 | Elephant foot compensation | The profile's own (0.075 mm on the A1) | The first layer spreads into the play |
 | Size in the slicer | 100 % | Scaling scales the play too |
 
-All joints at their default size were sliced this way with Bambu Studio 02.09.02.65 for the A1, 0.4 mm nozzle, PETG Basic: no supports, no warnings about the parts.
+All joints at their default size were sliced this way with Bambu Studio 02.09.02.65 for the A1, 0.4 mm nozzle, PETG Basic: no supports, no warnings about the parts. The tool itself does not slice: say so if you did not.
 
 ## Play
 

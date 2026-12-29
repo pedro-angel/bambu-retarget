@@ -251,19 +251,20 @@ def sao_shachi_tsugi(w=30.0, h=20.0, tongue=None, tongue_h=None, length=None,
                        ("key", (x0, tongue / 2, h), (x0 + key, tongue / 2, h)),
                        ("behind", (x0 + key, 0, h), (length, 0, h))],
                  proud={"key1": sink, "key2": sink},
-                 note=f"the keys start {sink:.1f} mm proud and tighten as "
+                 note="keys from above, thin end first, the sloping side away "
+                      f"from a. They start {sink:.1f} mm proud and tighten as "
                       "they go down to flush; push them out from below")
 
 
-def _scarf(w, length, step, nose, gap, h, lip):
+def _scarf(w, length, step, nose, gap, stub):
     """Plan of a tabled scarf: the member below the zigzag, x from -length/2
     to length/2. Turned half a turn about z it is the other member. `gap`:
     room for a key between the two steps. `nose`: the tongues at the ends,
     in the lower half (kanawa) or the whole height (okkake)."""
     e, c, g = step / 2, length / 2, gap / 2
-    plan = polygon([(-c - 2 * w, -w / 2), (c, -w / 2), (c, -e), (g, e),
+    plan = polygon([(-c - stub, -w / 2), (c, -w / 2), (c, -e), (g, e),
                     (g, -e), (-g, -e), (-c, e), (-c, w / 2),
-                    (-c - 2 * w, w / 2)])
+                    (-c - stub, w / 2)])
     # tongue on the tip of the member, next to the scarf face
     t = (w / 2 - e) * 0.45
     tip = polygon([(c - 1, -e - t), (c + nose, -e - t), (c + nose, -e),
@@ -272,7 +273,7 @@ def _scarf(w, length, step, nose, gap, h, lip):
 
 
 def _scarf_pair(w, h, length, step, nose, gap, lip, stub):
-    plan, tip = _scarf(w, length, step, nose, gap, h, lip)
+    plan, tip = _scarf(w, length, step, nose, gap, stub)
     cut = box(-length / 2 - stub, length, -w / 2, w / 2, 0, h)
     a = prism(plan, 0, h) ^ cut
     a = a - prism(tip.rotate(180), -1, lip) + prism(tip, 0, lip)
@@ -481,7 +482,7 @@ def sage_kama(w=30.0, d=30.0, h=30.0, rail=None, tenon=None, drop=None,
                        ("wedge", (-c, rail, tenon),
                         (-c, rail, top + taper * d))],
                  note="put b in raised by `drop`, let it down, then the "
-                      "wedge from the far side")
+                      "wedge from the far side, thin end first")
 
 
 @joint("込み栓", "pinned tenon", "tee",

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from manifold3d import Manifold
+from manifold3d import Manifold, OpType
 
 import joinery_catalog as cat
 import joinery_core as c
@@ -277,6 +277,34 @@ def test_coupon_marks_the_sets(tmp_path, capsys):
 
 # ---------- cut and compose ----------
 
+@pytest.mark.parametrize("name", [n for n in NAMES
+                                  if cat.JOINTS[n]["kind"] == "splice"])
+def test_a_cut_loses_no_part_of_the_model(name):
+    model = c.box(0, 24, 0, 16, -200, 260)
+    joint, _ = sashimono.cut(model, name, {}, c.Z, c.Y, 30)
+    left = Manifold.batch_boolean([p.solid for p in joint.parts],
+                                  OpType.Add).volume()
+    assert 0.98 * model.volume() < left < 1.01 * model.volume()
+
+
+@pytest.mark.parametrize("name", ["kama-tsugi", "kanawa-tsugi",
+                                  "koshikake-ari-tsugi"])
+def test_total_is_the_length_of_the_bar(name, tmp_path, capsys):
+    code, out = run(capsys, "make", name, "w=20", "h=12", "--total", "200",
+                    "--out", str(tmp_path))
+    assert code == 0, out
+    tri = sashimono.read_model(tmp_path / f"{name}_assembled.stl")
+    b = tri.bounding_box()
+    assert b[3] - b[0] == pytest.approx(200, abs=0.01)
+
+
+def test_keys_with_a_taper_follow_the_play(capsys):
+    _, one = run(capsys, "make", "sao-shachi-tsugi", "--play", "0.2")
+    j = cat.build("sao-shachi-tsugi", **sashimono.with_play(
+        "sao-shachi-tsugi", {}, 0.2))
+    assert j.proud["key1"] == pytest.approx(2 * 0.2 / 0.05)
+
+
 def test_cut_keeps_the_model(tmp_path, capsys):
     bar = c.box(5, 35, -100, 100, 3, 15) - c.box(15, 25, -80, -60, 0, 20)
     sashimono.write_stl(tmp_path / "bar.stl", [bar])
@@ -350,3 +378,19 @@ def test_a_solid_that_is_not_closed_is_refused(tmp_path):
         b"\0" * 80 + np.uint32(len(tri)).tobytes() + rec.tobytes())
     with pytest.raises(sashimono.Wrong, match="not a closed mesh"):
         sashimono.read_model(tmp_path / "open.stl")
+
+
+def test_a_bar_between_two_joints(capsys):
+    code, out = run(capsys, "strength", "komisen-hozo", "--weight", "4",
+                    "--between", "120", "--plastic", "petg")
+    assert code == 0 and "ok" in out, out
+    # a long bar gives way in its own middle: F L / 4 on the full section
+    _, out = run(capsys, "strength", "komisen-hozo", "--force=0,0,-100",
+                 "--between", "4000", "--plastic", "petg")
+    assert "First: " in out
+    times = float(out.split("breaks at ")[1].split(" times")[0])
+    hand = 50 * 12 * 30 ** 2 / 6 / (100 * 4000 / 4)
+    assert times <= round(hand, 1) + 0.05
+    code, out = run(capsys, "strength", "komisen-hozo", "--pull", "5",
+                    "--between", "100")
+    assert code == 2 and "across the bar" in out

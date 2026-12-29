@@ -52,7 +52,13 @@
 <path d="M503.7 261L503.7 261L503.7 261L526.6 276.8L526.6 276.8L526.7 276.8L526.7 276.8L526.7 262.5L526.7 262.5L526.7 262.5L526.6 262.5L517.2 255.9L517.2 255.9L517.1 255.9L517.1 255.9L503.7 261Z" fill="none" stroke="#2b2b2b" stroke-width="1.2" stroke-linejoin="round"/>
 <path d="M494.2 274.8L494.2 274.8L494.2 274.8L494.2 274.8L494.2 274.8L517.1 290.6L517.1 290.6L517.1 290.6L517.2 290.6L517.2 290.6L517.2 290.6L526.6 276.9L526.6 276.9L526.6 276.9L526.6 276.9L503.7 261L503.7 261L503.7 261L503.7 261L494.2 274.8Z" fill="none" stroke="#2b2b2b" stroke-width="1.2" stroke-linejoin="round"/>
 <path d="M494.2 274.8L494.2 289.2L494.2 289.2L494.2 289.2L494.2 289.2L503.7 295.7L503.7 295.7L503.7 295.7L503.7 295.7L517.1 290.7L517.1 290.6L517.1 290.6L517.1 290.6L494.2 274.8L494.2 274.8L494.2 274.8Z" fill="none" stroke="#2b2b2b" stroke-width="1.2" stroke-linejoin="round"/>
-<text x="24.0" y="506.0" font-size="12" fill="#666" text-anchor="start">from the front (x, z)</text>
+<path d="M938.0 58.0L962.1 48.9" fill="none" stroke="#2b2b2b" stroke-width="1.4"/>
+<text x="970.1" y="49.8" font-size="13" fill="#2b2b2b" text-anchor="middle" font-weight="600">x</text>
+<path d="M938.0 58.0L920.1 45.7" fill="none" stroke="#2b2b2b" stroke-width="1.4"/>
+<text x="914.2" y="45.6" font-size="13" fill="#2b2b2b" text-anchor="middle" font-weight="600">y</text>
+<path d="M938.0 58.0L938.0 32.2" fill="none" stroke="#2b2b2b" stroke-width="1.4"/>
+<text x="938.0" y="27.6" font-size="13" fill="#2b2b2b" text-anchor="middle" font-weight="600">z</text>
+<text x="24.0" y="506.0" font-size="12" fill="#666" text-anchor="start">front (x, z)</text>
 <path d="M70.8 673.5L70.8 686.5L70.8 686.5L79.9 695.6L79.9 695.6L92.9 695.6L92.9 695.6L102 686.5L102 686.5L102 673.5L102 673.5L92.9 664.4L92.9 664.4L79.9 664.4L79.9 664.4L70.8 673.5Z" fill="#c56b58" stroke="#c56b58" stroke-width="0.6"/>
 <path d="M128 716.4L128 732L128 732L232 732L232 732L232 628L232 628L128 628L128 628L128 643.6Z" fill="#89abc5" stroke="#89abc5" stroke-width="0.6"/>
 <path d="M24 576L24 836L24 836L128 836L128 836L128 576L128 576L24 576ZM70.8 686.5L70.8 673.5L70.8 673.5L79.9 664.4L79.9 664.4L92.9 664.4L92.9 664.4L102 673.5L102 673.5L102 686.5L102 686.5L92.9 695.6L92.9 695.6L79.9 695.6L79.9 695.6L70.8 686.5Z" fill="#d5b181" stroke="#d5b181" stroke-width="0.6"/>
@@ -79,7 +85,7 @@
 <path d="M260.5 666.9L265.5 661.9" fill="none" stroke="#0b5cad" stroke-width="0.8"/>
 <path d="M260.5 698.1L265.5 693.1" fill="none" stroke="#0b5cad" stroke-width="0.8"/>
 <text x="260.0" y="680.0" font-size="10" fill="#0b5cad" text-anchor="middle" transform="rotate(-90 260.0 680.0)">pin 9</text>
-<text x="288.0" y="506.0" font-size="12" fill="#666" text-anchor="start">from above (x, y)</text>
+<text x="288.0" y="506.0" font-size="12" fill="#666" text-anchor="start">above (x, y)</text>
 <path d="M392 763.2L392 804.8L392 804.8L496 804.8L496 804.8L496 763.2L496 763.2L392 763.2Z" fill="#89abc5" stroke="#89abc5" stroke-width="0.6"/>
 <path d="M288 732L288 836L288 836L392 836L392 836L392 732L392 732L288 732Z" fill="#d5b181" stroke="#d5b181" stroke-width="0.6"/>
 <path d="M334.8 732L334.8 836L343.9 836L343.9 732Z" fill="none" stroke="#555" stroke-width="0.7" stroke-dasharray="4 3"/>
@@ -116,7 +122,7 @@
 <path d="M285.5 720.5L290.5 715.5" fill="none" stroke="#0b5cad" stroke-width="0.8"/>
 <path d="M389.5 720.5L394.5 715.5" fill="none" stroke="#0b5cad" stroke-width="0.8"/>
 <text x="340.0" y="715.0" font-size="10" fill="#0b5cad" text-anchor="middle">depth 30</text>
-<text x="535.0" y="506.0" font-size="12" fill="#666" text-anchor="start">from the end (y, z)</text>
+<text x="535.0" y="506.0" font-size="12" fill="#666" text-anchor="start">end (y, z)</text>
 <path d="M566.2 628L566.2 732L566.2 732L607.8 732L607.8 732L607.8 628L607.8 628L566.2 628Z" fill="#89abc5" stroke="#89abc5" stroke-width="0.6"/>
 <path d="M535 576L535 836L535 836L639 836L639 836L639 576L639 576L535 576ZM566.2 732L566.2 716.4L566.2 643.6L566.2 628L566.2 628L607.8 628L607.8 628L607.8 643.6L607.8 716.4L607.8 732L607.8 732L566.2 732Z" fill="#d5b181" stroke="#d5b181" stroke-width="0.6"/>
 <path d="M535 686.5L535 695.6L639 695.6L639 686.5Z" fill="none" stroke="#555" stroke-width="0.7" stroke-dasharray="4 3"/>
@@ -192,6 +198,6 @@
 <path d="M511 952.9L511 961L511 961L511 961L511 961L516.9 965.1L516.9 965.1L516.9 965.1L516.9 965.1L521.7 965.5L521.7 965.5L521.7 965.5L521.7 965.5L521.7 965.5L521.7 965.5L521.7 948.9L521.7 948.9L521.7 948.9L521.7 948.9L521.7 948.9L521.6 948.9L511 952.9L511 952.9L511 952.9Z" fill="none" stroke="#2b2b2b" stroke-width="1.2" stroke-linejoin="round"/>
 <path d="M534.9 949.9L534.9 964.3L534.9 964.3L534.9 964.3L534.9 964.3L534.9 964.3L534.9 964.3L540.8 962.1L540.8 962.1L540.8 962.1L540.8 962.1L542.8 955.3L542.8 955.3L542.8 955.3L542.8 955.3L534.9 949.9L534.9 949.9L534.9 949.9Z" fill="none" stroke="#2b2b2b" stroke-width="1.2" stroke-linejoin="round"/>
 <text x="501.8" y="1126.0" font-size="13" fill="#2b2b2b" text-anchor="middle" font-weight="600">a</text>
-<text x="24.0" y="1152.0" font-size="13" fill="#2b2b2b" text-anchor="start">Assembly: a stands still; b: -x; pin: -y</text>
+<text x="24.0" y="1152.0" font-size="13" fill="#2b2b2b" text-anchor="start">Assembly: a stays; b moves towards -x; pin moves towards -y</text>
 <text x="24.0" y="1171.0" font-size="13" fill="#2b2b2b" text-anchor="start">Open: Nothing while the pin stays; it comes out along y.</text>
 </svg>
