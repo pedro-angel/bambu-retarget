@@ -27,11 +27,11 @@ A weight at a distance is both `down` and `bend down`: use `strength --weight KG
 ## Method
 
 1. The parts are rigid. The faces they share are a bed of springs that push and never pull, without friction. That gives the pressure on every face from equilibrium.
-2. Every part is cut by planes across x, y and z. The material that a cut separates from the rest of its member is loaded by the pressures on it, and the cut face carries them: pull over area, bending over section modulus, 1.5 times shear over area, torsion of the equivalent rectangle, combined as a square sum.
-3. The first cut to reach the strength of the plastic, or the first face to be crushed, gives the load. If a thin edge gives way first, it is taken out and the rest is loaded again: `breaks` is the strongest state on that way, but never more than 1.5 times the load of the first damage. So the advised third stays below half of that load.
+2. Every part is cut by planes across x, y and z. The material that a cut separates from the rest of its member is loaded by the pressures on it, and the cut face carries them: pull over area, bending over section modulus, 1.5 times shear over area, torsion by the thickness of the section, combined as a square sum.
+3. The first cut to reach the strength of the plastic, or the first face to be crushed, gives the load. If a thin edge gives way first, it is taken out and the rest is loaded again: `breaks` is the strongest state on that way, but never more than 1.5 times the load of the first damage. So the advised third is at most half of that load.
 4. A shear force across the layers also shears one layer off the other, so it is held against the lower strength between layers. Torsion too.
 
-A linear program over all rigid motions of all parts decides whether the shape holds a load. If any part of it, however small, points along an open way, the load is `not held`; alone, such a motion shows as `free`. The faces are compared without play, so the printed parts are also moved through each other: with four times the play they still have to stop each other.
+A linear program over all rigid motions of all parts decides whether the shape holds a load. If any part of it, however small, points along an open way, the load is `not held`; alone, such a motion shows as `free`. The faces are compared without play, so the printed parts are also moved through each other: with four times the play they still have to stop each other. If only a turn gets through, as with a thin plate that twists out, that turn counts as `free`.
 
 ## Material values
 

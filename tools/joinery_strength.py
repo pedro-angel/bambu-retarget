@@ -300,18 +300,11 @@ class Sections:
         ctr = r.mean(0)
         d = r - ctr
         inertia = (d.T @ d) * h * h + np.eye(2) * area * h * h / 12
-        w, _ = np.linalg.eigh(inertia)
-        b = np.sqrt(12 * w[0] / area)               # equivalent rectangle
-        _, islands = ndimage.label(s)
-        # torsion: as a rectangle no thicker than the widest circle that fits,
-        # so that an L or a U does not count as a block; islands add up
-        lab, _ = ndimage.label(s)
-        deep = 2 * h * ndimage.distance_transform_edt(np.pad(s, 1))[1:-1, 1:-1]
-        ids = range(1, islands + 1)
-        size = ndimage.sum(s, lab, ids) * h * h
-        thick = np.minimum(ndimage.maximum(deep, lab, ids), b)
-        twist = 1 / np.sum(size * thick / (3 + 1.8 * np.minimum(
-            thick * thick / size, 1)))
+        # torsion: stiffness 4 x the sum of the squared distance to the edge
+        # (a strip of thickness t: t^3 / 3 per length), over the largest
+        # thickness. Up to 20 % low for a block, and right for thin walls
+        deep = ndimage.distance_transform_edt(np.pad(s, 1)) * h
+        twist = 2 * deep.max() / (4 * (deep ** 2).sum() * h * h)
         o = np.zeros(3)
         o[ax] = pos
         o[other] = ctr
@@ -375,6 +368,7 @@ class Strength:
             size, 1))) / 48), 0.15)
         self.solids = solids or c.fitted(joint, play, play_up)
         self.bed = Bed(joint, patches, max(size) / 24)
+        self.loose = []         # moments that the play lets through
         self.freedom = c.Freedom(joint, patches)
         self.sections = Sections(joint, self.solids, self.bed, self.cell)
 
@@ -409,8 +403,12 @@ class Strength:
         higher than `BEYOND` times the one of the first damage, `first`."""
         gone = np.zeros(len(self.bed.P), bool)
         best = first = None
-        if not self.freedom.holds(force, moment,
-                                  self.bed.o if at is None else at):
+        where = self.bed.o if at is None else np.asarray(at, float)
+        about = np.asarray(moment, float) + np.cross(where - self.bed.o,
+                                                     force)
+        if not self.freedom.holds(force, moment, where) or any(
+                about @ m > 1e-6 * max(np.linalg.norm(about), 1e-9)
+                for m in self.loose):
             return dict(use=np.inf, part=None, mode="not held", rub={},
                         first=np.inf)
         for _ in range(12):

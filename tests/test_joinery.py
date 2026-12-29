@@ -86,6 +86,25 @@ def test_a_joint_too_small_for_its_play_is_refused(capsys):
     assert code == 1 and "slip past" in out
 
 
+@pytest.mark.parametrize("words", [
+    ["suitsuki-zan", "w=200"], ["okkake-daisen-tsugi", "length=200"],
+    ["okkake-daisen-tsugi", "length=160"]])
+def test_a_long_joint_is_sound(words, capsys):
+    code, out = run(capsys, "make", *words)
+    assert code == 0, out
+
+
+def test_a_thin_plate_may_twist_out_but_holds_its_pull(capsys):
+    code, out = run(capsys, "make", "ari-tsugi", "w=60", "h=5")
+    assert code == 0 and "lets it turn: twist+, twist-" in out
+    code, out = run(capsys, "strength", "ari-tsugi", "w=60", "h=5",
+                    "--pull", "50")
+    assert code == 0, out
+    code, out = run(capsys, "strength", "ari-tsugi", "w=60", "h=5",
+                    "--pull", "50", "--twist", "0.01")
+    assert code == 1 and "does not hold" in out
+
+
 # ---------- the checks find what is wrong ----------
 
 def two(a, b, **more):
@@ -268,6 +287,18 @@ def test_strength_says_yes_no_and_open(capsys):
         assert code == 1 and "does not hold" in out, load
 
 
+def test_a_proposed_size_can_be_made(capsys):
+    code, out = run(capsys, "strength", "sage-kama", "--weight", "10",
+                    "--arm", "300", "--plastic", "pla")
+    assert code == 1 and "no larger size" in out     # its bridge gets long
+    code, out = run(capsys, "strength", "komisen-hozo", "--weight", "5",
+                    "--arm", "250", "--plastic", "pla")
+    new = out.split("enough with ")[1].split("\n")[0].split()
+    code, out = run(capsys, "strength", "komisen-hozo", *new, "--weight",
+                    "5", "--arm", "250", "--plastic", "pla")
+    assert code == 0, out
+
+
 def test_the_size_it_proposes_is_enough(capsys):
     joint = cat.build("oire-ari-kake", r=0.5)
     s = st.Strength(joint, 0, 0)
@@ -327,6 +358,10 @@ def test_a_cut_keeps_what_is_wider_beyond_the_joint():
     joint, _ = sashimono.cut(model, "ari-tsugi", {}, c.X, c.Z, 0)
     assert sum(p.solid.volume() for p in joint.parts) \
         == pytest.approx(model.volume(), rel=1e-4)
+    for name in ("ari-tsugi", "kanawa-tsugi", "okkake-daisen-tsugi"):
+        joint, _ = sashimono.cut(model, name, {}, c.X, c.Z, 0)
+        # a high end of a does not stop b from lifting out
+        assert c.walk(joint, c.fitted(joint)) == [], name
 
 
 def test_cut_keeps_the_model(tmp_path, capsys):
@@ -444,4 +479,11 @@ def test_an_angle_section_does_not_twist_like_a_block():
     made.items = []
     made._add(None, None, s, 0, [1, 2], c.X, 0.0, np.zeros(3), 0.25)
     thin = 54 * 6 ** 2 / 3
-    assert 0.9 * thin < 1 / made.items[0]["twist"] < 1.35 * thin
+    assert 0.8 * thin < 1 / made.items[0]["twist"] < 1.2 * thin
+    s = np.zeros((180, 80), bool)
+    s[:, :15], s[60:120, :65] = True, True      # T: 36 x 3 and 12 x 10, 0.2
+    made._add(None, None, s, 0, [1, 2], c.X, 0.0, np.zeros(3), 0.2)
+    assert 1 / made.items[1]["twist"] < 392     # by the torsion equation
+    made._add(None, None, np.ones((120, 80), bool), 0, [1, 2], c.X, 0.0,
+              np.zeros(3), 0.25)
+    assert 0.85 * 2904 < 1 / made.items[2]["twist"] < 2904

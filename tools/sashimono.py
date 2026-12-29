@@ -132,9 +132,13 @@ def checks(joint, solids, play, play_up, nozzle=0.4, holds=None):
                if not lost else f"no longer: {', '.join(sorted(lost))}"))
     lost = [] if joint.params.get("composed") else \
         c.slips(joint, play, play_up)
-    if lost:
+    loose = joint.params.get("loose", lost)
+    if lost and not c.turns_only(lost):
         say(False, "too small for its play, the parts would slip past each "
             f"other: {', '.join(lost)}")
+    elif loose:
+        say(True, f"but its play lets it turn: {', '.join(loose)}. Do not "
+            "count on it there")
     bad = c.walk(joint, solids)
     say(not bad, "it goes together and comes apart without collision"
         if not bad else f"it does not go together: {bad[0]}")
@@ -290,10 +294,12 @@ NEWTON = ("pull", "push", "up", "down", "side+", "side-")
 
 def strong(joint, play, play_up, solids=None):
     lost = c.slips(joint, play, play_up)
-    if lost:
+    if not c.turns_only(lost):
         raise ValueError("it is too small for its play, the parts would slip "
                          f"past each other: {', '.join(lost)}")
-    return st.Strength(joint, play, play_up, solids=solids)
+    s = st.Strength(joint, play, play_up, solids=solids)
+    s.loose = [c.cases(joint)[k][1] for k in lost]
+    return s
 
 
 def table(joint, solids=None, play=PLAY, play_up=PLAY_UP):
@@ -388,14 +394,18 @@ def enough(a, s, F, M, arm, plastic, share):
     given = sizes(a.sizes)
     base = {n: p.default for n, p in inspect.signature(
         cat.JOINTS[a.joint]["build"]).parameters.items()
-        if isinstance(p.default, float)}
+        if isinstance(p.default, float) and n != "play"}
     for _ in range(4 if k else 0):
         new = {n: v if n in FIXED else np.ceil(2 * v * k) / 2
                for n, v in {**base, **given}.items()}
         k *= 1.08
         try:
-            big = strong(cat.build(a.joint, **with_play(a.joint, new, a.play)),
-                         a.play, a.play_up)
+            joint = cat.build(a.joint, **with_play(a.joint, new, a.play))
+            solids = c.fitted(joint, a.play, a.play_up)
+            if not all(ok for ok, _ in checks(joint, solids, a.play,
+                                              a.play_up)):
+                continue
+            big = strong(joint, a.play, a.play_up, solids)
         except ValueError:
             continue
         if big.under(F, M, plastic, big.bed.o + arm)["use"] <= share:
@@ -610,7 +620,7 @@ def do_coupon(a):
         found = checks(joint, solids, play, up, a.nozzle,
                        cat.JOINTS[a.joint]["holds"])
         print(f"{i} mark{'s' * (i > 1)}: play {play:g} mm per face")
-        if c.slips(joint, play, up):
+        if not c.turns_only(c.slips(joint, play, up)):
             print("      left out: the joint is too small for this play")
             continue
         good &= tell([f for f in found if not f[0]] or [(True, "all checks")])

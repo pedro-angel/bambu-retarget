@@ -338,10 +338,17 @@ class Freedom:
         # friction is not counted on against a load that pushes a key out
         eq = [r for name, d, r in self.stay
               if name != part or abs(np.dot(d, force)) < 1e-9]
-        r = linprog(-c, self.A, np.full(len(self.A), 1e-9), eq or None,
-                    np.zeros(len(eq)) if eq else None,
-                    self.bounds, method="highs")
-        if r.status != 0:
+        # standing still is always allowed, so "infeasible" is the solver's
+        # rounding: ask another one
+        for how, more in (("highs", {}), ("highs-ds", {"presolve": False}),
+                          ("highs-ipm", {}), ("highs-ipm",
+                                              {"presolve": False})):
+            r = linprog(-c, self.A, np.full(len(self.A), 1e-9), eq or None,
+                        np.zeros(len(eq)) if eq else None,
+                        self.bounds, method=how, options=more)
+            if r.status == 0:
+                break
+        else:
             raise RuntimeError(f"freedom: {r.message}")
         return -r.fun
 
@@ -376,6 +383,7 @@ def slips(joint, play, play_up, margin=4.0):
         return ["everything: the play eats a part"]
     pts = np.vstack([t.reshape(-1, 3) for *_, t in contacts(joint)])
     o, reach = (pts.min(0) + pts.max(0)) / 2, np.ptp(pts, axis=0).max()
+    turns = int(np.clip(np.radians(40) * reach / 0.5, 40, 200))
 
     def split(names):
         return [Manifold.batch_boolean([v for k, v in s.items()
@@ -390,9 +398,11 @@ def slips(joint, play, play_up, margin=4.0):
     for k, mine, rest in [(k, *alone) for k in held] \
             + [(k, *block) for k in also]:
         f, m = cases(joint)[k]
-        for t in np.linspace(0, 1, 41)[1:]:
+        far = np.ptp(pts @ f) + margin * (play + play_up)
+        n = max(40, int(far / 0.25)) if np.any(f) else turns
+        for t in np.linspace(0, 1, n + 1)[1:]:
             if np.any(f):
-                moved = mine.translate(f * t * reach)
+                moved = mine.translate(f * t * far)
             else:                       # turned about the middle, up to 40°
                 a = np.radians(40 * t)
                 K = np.cross(np.eye(3), -m)
@@ -406,7 +416,23 @@ def slips(joint, play, play_up, margin=4.0):
     return out
 
 
+def turns_only(motions):
+    """A joint that its play lets turn a little farther still holds every
+    force; one that a force pulls apart is no joint."""
+    return all(k.startswith(("bend", "twist")) for k in motions)
+
+
 # ---------- assembly ----------
+
+def _goes_on(one, other, way, limit):
+    """Out of the joint, but within the outline of a wide part: does it get
+    away if it goes on the same way?"""
+    way = np.asarray(way, float) / np.linalg.norm(way)
+    a, b = (np.array(s.bounding_box()) for s in (one, other))
+    far = np.ptp([a[:3], a[3:], b[:3], b[3:]], axis=0) @ np.abs(way)
+    return all((one.translate(way * t) ^ other).volume() <= limit
+               for t in np.arange(0, far + 1, 1.0))
+
 
 def walk(joint, solids, step=0.25, limit=0.02):
     """Take the parts out along `joint.apart`. Returns a list of problems.
@@ -438,7 +464,10 @@ def walk(joint, solids, step=0.25, limit=0.02):
             a = np.array(solids[k].translate(at[k]).bounding_box())
             for q in still:
                 b = np.array(solids[q].translate(at[q]).bounding_box())
-                if np.all(a[:3] < b[3:]) and np.all(b[:3] < a[3:]):
+                if np.all(a[:3] < b[3:]) and np.all(b[:3] < a[3:]) \
+                        and not _goes_on(solids[k].translate(at[k]),
+                                         solids[q].translate(at[q]),
+                                         path[-1], limit):
                     problems.append(f"{k} is not clear of {q} at the end")
         out |= set(names)
     if len(joint.names) - len(out) != 1:
@@ -537,11 +566,12 @@ def compose(bars, placed, ground, load, away, up, apart, play=0.10,
     names = [b.name for b in bars]
     drawn = {b.name: b.solid for b in bars}
     real = dict(drawn)
-    keys = []
+    keys, loose = [], set()
     for n, (j, M, who) in enumerate(placed, 1):
         fit = fitted(j, play, play_up)
         lost = slips(j, play, play_up)
-        if lost:
+        loose |= {f"{k} at joint {n}" for k in lost if turns_only([k])}
+        if not turns_only(lost):
             raise ValueError(f"joint {n} is too small for its play: "
                              f"{', '.join(lost)}")
         room = Manifold.batch_boolean([p.body or p.solid for p in j.parts],
@@ -569,4 +599,4 @@ def compose(bars, placed, ground, load, away, up, apart, play=0.10,
                     for b in bars]
     return Joint(parts, ground, load, np.asarray(away, float),
                  np.asarray(up, float), apart,
-                 params={"composed": True}), real
+                 params={"composed": True, "loose": sorted(loose)}), real
