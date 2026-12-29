@@ -1,6 +1,6 @@
 # bambu-retarget
 
-Claude Code plugin. It turns a multi-part, multi-plate Bambu Studio 3MF into a sliced single-plate project for a Bambu Lab A1 with AMS: printing by object (one filament change per colour boundary, no prime tower), another layer height, a target assembled height, and joint clearances restored after scaling.
+Claude Code plugin with two uses. It turns a multi-part, multi-plate Bambu Studio 3MF into a sliced single-plate project for a Bambu Lab A1 with AMS: printing by object (one filament change per colour boundary, no prime tower), another layer height, a target assembled height, and joint clearances restored after scaling. And it designs Japanese joints that hold printed parts together without screws or glue.
 
 ## Contents
 
@@ -9,6 +9,7 @@ Claude Code plugin. It turns a multi-part, multi-plate Bambu Studio 3MF into a s
 | `agents/3mf-inspector.md` | Measures the 3MF, rebuilds an incoherent assembly, drafts `joints.toml` |
 | `agents/fit-engineer.md` | Turns the report and a target height into `fit.toml` / `joints.toml`; reads fit tables |
 | `agents/bambu-slicer.md` | Adapts `job.toml`, retargets, slices, verifies the G-code |
+| `skills/sashimono/` | Joints without screws or glue: how to choose, size, make and print them; catalog of 19 with a drawing and a strength table each |
 | `bin/bambu-retarget` | Launcher on the Bash `PATH`; `bambu-retarget help` |
 | `tools/` | Python scripts (PEP 723, run with `uv`) |
 | `templates/` | Example `job.toml`, `fit.toml`, `joints.toml` |
@@ -49,6 +50,21 @@ BambuStudio asks to repair a model with non-manifold or open edges in another pr
 
 It does not measure wall thickness and does not judge bodies that pass through each other: the slicer joins those.
 
+## Joints without screws or glue
+
+```
+bambu-retarget sashimono list                                          # 19 Japanese joints
+bambu-retarget sashimono make kama-tsugi w=30 h=20 --out parts         # checked STL, 3MF, drawing, report
+bambu-retarget sashimono cut bar.stl kanawa-tsugi --axis x --up z --at 120 --out parts
+bambu-retarget sashimono strength oire-ari-kake --weight 5 --arm 150   # kg, mm
+```
+
+![Splice with draw keys](skills/sashimono/blueprints/sao-shachi-tsugi.svg)
+
+In Claude Code, ask for a joint and the `sashimono` skill does the rest. A joint is written only if every part is closed, the play is right on every face, the shape holds what the catalog says, the parts go together without collision and print without supports.
+
+The strength (pull, weight, bending, torsion, at any angle, for PLA Basic and PETG Basic) is calculated from Bambu Lab's data sheets. It agrees with hand calculations within 3 % and lies below an elastic model; no joint has been loaded until it broke yet. The method and its assumptions are in `skills/sashimono/references/strength.md`.
+
 ## Versions
 
 The manifest declares no version: Claude Code uses the commit as the version, so every merge to `main` is an update. Machines with auto-update enabled for the marketplace receive it on their own; otherwise run `claude plugin marketplace update pedro-angel` and `claude plugin update bambu-retarget@pedro-angel`.
@@ -57,7 +73,7 @@ Each stage records the commit it ran with (`tool_version`), and `slice` the slic
 
 ## Development
 
-`make test` (unit tests), `make validate` (manifest), `make test-e2e E2E_JOB=<project>/models/<name>/job.toml` (retarget, slice and verify a real job; needs BambuStudio).
+`make test` (unit tests, about four minutes), `make validate` (manifest), `make test-e2e E2E_JOB=<project>/models/<name>/job.toml` (retarget, slice and verify a real job; needs BambuStudio).
 
 ## Scope and limits
 

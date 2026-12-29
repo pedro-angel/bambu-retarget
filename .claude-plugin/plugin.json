@@ -1,6 +1,6 @@
 {
   "name": "bambu-retarget",
-  "description": "Re-target a multi-part Bambu Studio 3MF to one plate on a Bambu Lab A1 with AMS: by-object printing, another layer height, a target assembled height, and joint clearances restored after scaling. Three agents plus the tools they run.",
+  "description": "Re-target a multi-part Bambu Studio 3MF to one plate on a Bambu Lab A1 with AMS: by-object printing, another layer height, a target assembled height, and joint clearances restored after scaling. Also Japanese joints (sashimono) that hold printed parts without screws or glue: catalog, checks, strength calculation. Three agents and a skill plus the tools they run.",
   "author": {
     "name": "pedro-angel"
   },
