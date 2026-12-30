@@ -24,6 +24,8 @@ usage: bambu-retarget <command> [args]
   gate <job.toml>        GO / NO-GO, report; deliverable on GO or when every red row has a declared
                          [[exceptions]] entry in the job (exit 1 = NO-GO)
   all <job.toml>         fit -> slice -> verify-gcode -> verify-fit -> gate
+  sashimono <command>    interlocking joints for printed parts: list, show, make, cut, coupon, strength,
+                         angles, table; --help for arguments
   root                   print the plugin directory
 USAGE
 }
@@ -45,6 +47,7 @@ case "$cmd" in
   assemble) run fit_assembly "$@" ;;
   mesh-check)  run mesh_check check "$@" ;;
   mesh-repair) run mesh_check repair "$@" ;;
+  sashimono) run sashimono "$@" ;;
   fit)          need_job "$@"; run fit_plan "$@"; run fit_apply "$@" ;;
   retarget)     need_job "$@"; run retarget_3mf "$@" ;;
   slice)        need_job "$@"; run retarget_3mf "$1"; run slice_3mf "$@" ;;
