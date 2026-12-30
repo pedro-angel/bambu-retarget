@@ -54,9 +54,9 @@ It does not measure wall thickness and does not judge bodies that pass through e
 
 ```
 bambu-retarget sashimono list                                          # 19 Japanese joints
-bambu-retarget sashimono make kama-tsugi w=30 h=20 --out parts         # checked STL, 3MF, drawing, report
-bambu-retarget sashimono cut bar.stl kanawa-tsugi --axis x --up z --at 120 --out parts
-bambu-retarget sashimono strength oire-ari-kake --weight 5 --arm 150   # kg, mm
+bambu-retarget sashimono make gooseneck-splice w=30 h=20 --out parts         # checked STL, 3MF, drawing, report
+bambu-retarget sashimono cut bar.stl keyed-scarf --axis x --up z --at 120 --out parts
+bambu-retarget sashimono strength housed-dovetail --weight 5 --arm 150   # kg, mm
 ```
 
 ![The catalog: 19 joints taken apart](skills/sashimono/blueprints/overview.svg)

@@ -6,7 +6,7 @@ Calculated, not measured: solid walls, parts printed as they lie in the files. L
 
 `breaks`: calculated. `short`: a third of it, for a load of minutes. `lasting`: a sixth, for a load that stays. `free`: only friction holds that motion. For the same shape at k times the size, forces grow with k² and moments with k³; for other proportions run `table`.
 
-## ari-tsugi, section 30 x 20 mm
+## dovetail-splice, section 30 x 20 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -25,7 +25,7 @@ Calculated, not measured: solid walls, parts printed as they lie in the files. L
 
 Of an uncut bar: pull 5 %, side+ 20 %, bend down 9 %, bend side+ 11 %, twist+ 17 %
 
-## kama-tsugi, section 30 x 20 mm
+## gooseneck-splice, section 30 x 20 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -44,7 +44,7 @@ Of an uncut bar: pull 5 %, side+ 20 %, bend down 9 %, bend side+ 11 %, twist+ 17
 
 Of an uncut bar: pull 8 %, side+ 14 %, bend down 12 %, bend side+ 16 %, twist+ 18 %
 
-## koshikake-ari-tsugi, section 30 x 20 mm
+## seated-dovetail-splice, section 30 x 20 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -63,7 +63,7 @@ Of an uncut bar: pull 8 %, side+ 14 %, bend down 12 %, bend side+ 16 %, twist+ 1
 
 Of an uncut bar: pull 2 %, side+ 4 %, bend down 17 %, bend side+ 12 %, twist+ 6 %
 
-## koshikake-kama-tsugi, section 30 x 20 mm
+## seated-gooseneck-splice, section 30 x 20 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -82,7 +82,7 @@ Of an uncut bar: pull 2 %, side+ 4 %, bend down 17 %, bend side+ 12 %, twist+ 6 
 
 Of an uncut bar: pull 3 %, side+ 5 %, bend down 24 %, bend side+ 13 %, twist+ 8 %
 
-## sao-shachi-tsugi, section 30 x 20 mm
+## keyed-tongue-splice, section 30 x 20 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -101,7 +101,7 @@ Of an uncut bar: pull 3 %, side+ 5 %, bend down 24 %, bend side+ 13 %, twist+ 8 
 
 Of an uncut bar: pull 4 %, down 22 %, side+ 11 %, bend down 13 %, bend side+ 10 %, twist+ 14 %
 
-## okkake-daisen-tsugi, section 30 x 30 mm
+## pinned-scarf, section 30 x 30 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -120,7 +120,7 @@ Of an uncut bar: pull 4 %, down 22 %, side+ 11 %, bend down 13 %, bend side+ 10 
 
 Of an uncut bar: pull 9 %, down 14 %, side+ 8 %, bend down 27 %, bend side+ 24 %, twist+ 21 %
 
-## kanawa-tsugi, section 30 x 30 mm
+## keyed-scarf, section 30 x 30 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -139,7 +139,7 @@ Of an uncut bar: pull 9 %, down 14 %, side+ 8 %, bend down 27 %, bend side+ 24 %
 
 Of an uncut bar: pull 8 %, down 5 %, side+ 4 %, bend down 23 %, bend side+ 29 %, twist+ 36 %
 
-## chigiri, section 40 x 10 mm
+## butterfly-key, section 40 x 10 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -158,7 +158,7 @@ Of an uncut bar: pull 8 %, down 5 %, side+ 4 %, bend down 23 %, bend side+ 29 %,
 
 Of an uncut bar: pull 5 %, side+ 11 %, bend down 34 %, bend side+ 19 %, twist+ 12 %
 
-## suitsuki-zan, section 14 x 60 mm
+## sliding-dovetail, section 14 x 60 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -177,7 +177,7 @@ Of an uncut bar: pull 5 %, side+ 11 %, bend down 34 %, bend side+ 19 %, twist+ 1
 
 Of an uncut bar: pull 4 %, down 0 %, side+ 10 %, bend down 5 %, bend side+ 6 %, twist+ 24 %
 
-## oire-ari-kake, section 30 x 30 mm
+## housed-dovetail, section 30 x 30 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -196,7 +196,7 @@ Of an uncut bar: pull 4 %, down 0 %, side+ 10 %, bend down 5 %, bend side+ 6 %, 
 
 Of an uncut bar: pull 5 %, down 26 %, side+ 11 %, bend down 19 %, bend side+ 17 %, twist+ 19 %
 
-## sage-kama, section 12 x 30 mm
+## wedged-tenon, section 12 x 30 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -215,7 +215,7 @@ Of an uncut bar: pull 5 %, down 26 %, side+ 11 %, bend down 19 %, bend side+ 17 
 
 Of an uncut bar: pull 7 %, down 17 %, side+ 21 %, bend down 24 %, bend side+ 47 %, twist+ 35 %
 
-## komisen-hozo, section 12 x 30 mm
+## pinned-tenon, section 12 x 30 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -234,7 +234,7 @@ Of an uncut bar: pull 7 %, down 17 %, side+ 21 %, bend down 24 %, bend side+ 47 
 
 Of an uncut bar: pull 6 %, down 36 %, side+ 36 %, bend down 50 %, bend side+ 48 %, twist+ 45 %
 
-## ai-gaki, section 20 x 20 mm
+## cross-lap, section 20 x 20 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -253,7 +253,7 @@ Of an uncut bar: pull 6 %, down 36 %, side+ 36 %, bend down 50 %, bend side+ 48 
 
 Of an uncut bar: pull 6 %, down 28 %, side+ 14 %, bend down 13 %, bend side+ 29 %, twist+ 27 %
 
-## mitsu-kude, section 4 x 12 mm
+## lattice-lap, section 4 x 12 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -272,7 +272,7 @@ Of an uncut bar: pull 6 %, down 28 %, side+ 14 %, bend down 13 %, bend side+ 29 
 
 Of an uncut bar: pull 2 %, down 21 %, side+ 16 %, bend down 4 %, bend side+ 14 %, twist+ 20 %
 
-## ishidatami-gumi, section 8 x 60 mm
+## box-joint, section 8 x 60 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -291,7 +291,7 @@ Of an uncut bar: pull 2 %, down 21 %, side+ 16 %, bend down 4 %, bend side+ 14 %
 
 Of an uncut bar: down 23 %, bend down 2 %, twist+ 22 %
 
-## ari-gumi, section 8 x 60 mm
+## through-dovetail, section 8 x 60 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -310,7 +310,7 @@ Of an uncut bar: down 23 %, bend down 2 %, twist+ 22 %
 
 Of an uncut bar: pull 3 %, down 21 %, side+ 33 %, bend down 6 %, bend side+ 8 %, twist+ 23 %
 
-## kakushi-ari, section 8 x 60 mm
+## hidden-dovetail, section 8 x 60 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -329,7 +329,7 @@ Of an uncut bar: pull 3 %, down 21 %, side+ 33 %, bend down 6 %, bend side+ 8 %,
 
 Of an uncut bar: pull 11 %, down 31 %, side+ 49 %, bend down 2 %, bend side+ 32 %, twist+ 24 %
 
-## tome-aikaki, section 30 x 12 mm
+## mitred-lap, section 30 x 12 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|
@@ -348,7 +348,7 @@ Of an uncut bar: pull 11 %, down 31 %, side+ 49 %, bend down 2 %, bend side+ 32 
 
 Of an uncut bar: pull 2 %, down 11 %, side+ 5 %, bend down 10 %, bend side+ 3 %, twist+ 10 %
 
-## sanpo-dome, section 30 x 30 mm
+## three-way-mitre, section 30 x 30 mm
 
 | Load | PLA Basic: breaks | short | lasting | PETG Basic: breaks | short | lasting | gives way first |
 |---|---|---|---|---|---|---|---|

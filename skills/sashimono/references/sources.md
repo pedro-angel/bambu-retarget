@@ -10,7 +10,7 @@ Dimensions and facts come from these; the drawings are the tool's own. Most page
 | tenkaizulab-list | https://tenkaizulab.com/column/tsugite-shiguchi-shurui/ | Overview of joints |
 | tenkaizulab-okkake | https://tenkaizulab.com/column/okkake-daisen/ | Worked sizes: length 300, width 120, step 15 mm |
 | tenkaizulab-kanawa | https://tenkaizulab.com/column/kanawa-tsugi/ | Worked sizes, key 30 mm |
-| kirakunat | http://www.kirakunat.com/金輪継ぎの手順/ | Order of assembly of the kanawa |
+| kirakunat | http://www.kirakunat.com/%E9%87%91%E8%BC%AA%E7%B6%99%E3%81%8E%E3%81%AE%E6%89%8B%E9%A0%86/ | Order of assembly of the keyed scarf |
 | rinsan | https://agriknowledge.affrc.go.jp/RN/2030831000.pdf | Load tests of timber splices |
 | bigsand | https://www.bigsandwoodworking.com/kama-tsugi-gooseneck-joint/ | Gooseneck: about half the depth over a seat |
 | seike | https://www.scribd.com/document/512004181/ | Seike, The Art of Japanese Joinery: the length of the neck hardly changes the strength |

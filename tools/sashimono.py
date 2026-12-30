@@ -423,7 +423,7 @@ def do_list(a):
         if j["kind"] != kind:
             kind = j["kind"]
             print(f"\n{kind}")
-        print(f"  {n:22} {j['kanji']}  {j['english']}. {j['use']}")
+        print(f"  {n:24} {j['english']}. {j['use']}")
     return 0
 
 
@@ -431,7 +431,8 @@ def do_show(a):
     given = sizes(a.sizes)
     joint, all_ = used(a.joint, given)
     j = cat.JOINTS[a.joint]
-    print(f"{j['kanji']}  {a.joint}: {j['english']} ({j['kind']})")
+    print(f"{cat.title(a.joint)} ({j['kind']}). "
+          f"Japanese name: {j['japanese']}")
     print(j["use"])
     print("Holds by its shape:", ", ".join(sorted(j["holds"])))
     print("Open:", j["free"])
@@ -497,7 +498,7 @@ def do_make(a):
             raise ValueError(f"the joint alone is longer than {a.total:g}")
         joint, params = used(a.joint, dict(given, stub=round(stub, 3)))
     return deliver(a, joint, c.fitted(joint, a.play, a.play_up),
-                   f"{j['kanji']} {a.joint}: {j['english']}", params,
+                   cat.title(a.joint), params,
                    j["holds"])
 
 
@@ -576,7 +577,7 @@ def do_cut(a):
     j = cat.JOINTS[a.joint]
     a.name = a.name or f"{Path(a.model).stem}_{a.joint}"
     return deliver(a, joint, c.fitted(joint, a.play, a.play_up),
-                   f"{a.name}: {j['kanji']} {j['english']}", params,
+                   f"{a.name}: {j['english']}", params,
                    j["holds"])
 
 
@@ -813,14 +814,14 @@ def _page(name):
     j = cat.JOINTS[name]
     joint, params = used(name, {})
     solids = c.fitted(joint, PLAY, PLAY_UP)
-    title = f"{j['kanji']} {name}: {j['english']}"
     order = "; ".join(draw.order(joint))
-    sheet = draw.blueprint(joint, solids, title, [
+    sheet = draw.blueprint(joint, solids, cat.title(name), [
         "Assembly: " + order, "Open: " + j["free"]])
     tab = table(joint, solids)
     w, h = joint.section
-    text = [f"## {name} {j['kanji']}", "", f"{j['english']} ({j['kind']}). "
+    text = [f"## {name}", "", f"{j['english'].capitalize()} ({j['kind']}). "
             f"{j['use']}", "",
+            f"- Japanese name: {j['japanese']}",
             f"- Drawing: [{name}.svg](../blueprints/{name}.svg)",
             f"- Open: {j['free']}", f"- Assembly: {order}",
             "- Sizes, default: " + ", ".join(
@@ -848,7 +849,7 @@ def do_docs(a):
     for name, sheet, _, _ in pages:
         (root / "blueprints" / f"{name}.svg").write_text(sheet)
     (root / "blueprints" / "overview.svg").write_text(draw.overview(
-        [(n, j["kanji"], cat.build(n)) for n, j in cat.JOINTS.items()], 5))
+        [(cat.label(n), cat.build(n)) for n in cat.JOINTS], 5))
     made = ("Written by `bambu-retarget sashimono docs`; change the tools, "
             "not this file.\n\n")
     (root / "references" / "catalog.md").write_text(
@@ -877,7 +878,7 @@ def main(argv=None):
         p = sub.add_parser(name)
         p.set_defaults(f=f)
         if joint:
-            p.add_argument("joint")
+            p.add_argument("joint", type=cat.key)
             p.add_argument("sizes", nargs="*", metavar="size=mm")
         return p
 
@@ -900,7 +901,7 @@ def main(argv=None):
     p = sub.add_parser("cut")
     p.set_defaults(f=do_cut)
     p.add_argument("model", help="closed STL or 3MF, mm")
-    p.add_argument("joint")
+    p.add_argument("joint", type=cat.key)
     p.add_argument("sizes", nargs="*", metavar="size=mm")
     p.add_argument("--axis", required=True, choices=["x", "y", "z"],
                    help="along the bar to cut")

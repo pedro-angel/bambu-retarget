@@ -15,7 +15,7 @@ Joints that hold by their shape, for parts printed on a Bambu Lab A1 in PLA Basi
 
 | You need | Command |
 | --- | --- |
-| The catalog, one line each | `list` |
+| The catalog, one line each | `list` (commands also take the Japanese names, such as `kama-tsugi`) |
 | Sizes, order of assembly, what stays open | `show JOINT` |
 | Check a joint; write it | `make JOINT w=30 h=20 [--out FOLDER --name NAME]` |
 | Split a model that exists | `cut MODEL.stl JOINT --axis x --up z --at 120 [--out FOLDER]` |
@@ -43,20 +43,20 @@ The parts of `make` are the joint with short ends. Give the length of the member
 
 | Case | First choice | Also |
 | --- | --- | --- |
-| Bar end to end, light, quick | `ari-tsugi` | `kama-tsugi`: longer neck, for pull; the version with keys is `sao-shachi-tsugi` |
-| Bar end to end, lies on supports, carries weight | `koshikake-kama-tsugi`, support under `b` | `koshikake-ari-tsugi` |
-| Bar end to end, bending or any direction | `okkake-daisen-tsugi` | `kanawa-tsugi`: comes apart again |
-| Bar end to end, slid together along its axis | `sao-shachi-tsugi` | |
-| Plates edge to edge | `chigiri` | `ari-tsugi` with a small `h` |
-| Cross bar into the side of a rail | `oire-ari-kake` | |
-| Rail into a post | `komisen-hozo` | `sage-kama`: a wedge from the far side instead of a pin across. Both come apart |
-| Rib, foot or batten on a plate | `suitsuki-zan` | |
-| Two bars that cross | `ai-gaki` | |
-| Lattice | `mitsu-kude` | |
-| Box corner, one side is pulled | `ari-gumi`, tails on the pulled side | `ishidatami-gumi`: simpler, open two ways |
-| Box corner, joint must not show | `kakushi-ari` | |
-| Frame corner, flat | `tome-aikaki` | |
-| Corner of three bars | `sanpo-dome` | |
+| Bar end to end, light, quick | `dovetail-splice` | `gooseneck-splice`: longer neck, for pull; the version with keys is `keyed-tongue-splice` |
+| Bar end to end, lies on supports, carries weight | `seated-gooseneck-splice`, support under `b` | `seated-dovetail-splice` |
+| Bar end to end, bending or any direction | `pinned-scarf` | `keyed-scarf`: comes apart again |
+| Bar end to end, slid together along its axis | `keyed-tongue-splice` | |
+| Plates edge to edge | `butterfly-key` | `dovetail-splice` with a small `h` |
+| Cross bar into the side of a rail | `housed-dovetail` | |
+| Rail into a post | `pinned-tenon` | `wedged-tenon`: a wedge from the far side instead of a pin across. Both come apart |
+| Rib, foot or batten on a plate | `sliding-dovetail` | |
+| Two bars that cross | `cross-lap` | |
+| Lattice | `lattice-lap` | |
+| Box corner, one side is pulled | `through-dovetail`, tails on the pulled side | `box-joint`: simpler, open two ways |
+| Box corner, joint must not show | `hidden-dovetail` | |
+| Frame corner, flat | `mitred-lap` | |
+| Corner of three bars | `three-way-mitre` | |
 
 ## Strength
 
@@ -76,6 +76,8 @@ Method, assumptions and how far it agrees with other calculations: [references/s
 The default play is 0.10 mm per face, and 0.20 mm on faces that look up or down on the plate. It printed well on one A1 with a 0.4 mm nozzle and PETG Basic. For another plastic, nozzle or printer, print a `coupon` first: `--play` takes the value found. A key that is too tight or too loose is changed with the play, never with the scale. Printing advice, and what to change after a test print: [references/printing.md](references/printing.md).
 
 ## Hand over
+
+Name the joint in plain English. Add the Japanese name only if they ask.
 
 Keep it short, in this order:
 

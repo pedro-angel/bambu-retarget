@@ -35,7 +35,7 @@ def design():
         c.Part("front", c.box(-w, w, -d, t - d, 0, HEIGHT), c.Y),
         c.Part("right", c.box(w - t, w, -d, d, 0, HEIGHT), -c.X),
         c.Part("left", c.box(-w, t - w, -d, d, 0, HEIGHT), c.X)]
-    corner = build("ari-gumi", t=t, h=HEIGHT)
+    corner = build("through-dovetail", t=t, h=HEIGHT)
     placed = [(corner, c.place((sx * (w - t), sy * (d - t), 0),
                                x=sx * c.X, y=sy * c.Y),
                {"a": "back" if sy > 0 else "front",
@@ -59,7 +59,7 @@ def main(folder):
         print(f"      {plastic}: the left board, pulled outwards in its "
               f"middle, breaks at {breaks:.0f} N ({sashimono.why(r)}); "
               f"lasting: {breaks * strength.ADVICE['lasting']:.0f} N")
-    sashimono.write_all(folder, "box", box, parts, "Box with ari-gumi "
+    sashimono.write_all(folder, "box", box, parts, "Box with through-dovetail "
                         "corners", {"basis": sashimono.ESTIMATE}, [])
     return 0
 

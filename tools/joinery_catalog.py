@@ -4,9 +4,9 @@ Every function returns a `Joint` whose parts touch without play; the play,
 the checks, the strength and the drawing come from the other modules. The
 frame is the same for each kind:
 
-* splice (tsugite): member `a` on -x, member `b` on +x, width along y,
+* splice: member `a` on -x, member `b` on +x, width along y,
   height along z, joint around x = 0;
-* corner, tee, cross, lattice (shiguchi, kumite): see each function.
+* corner, tee, cross, lattice: see each function.
 
 `w`, `h` (width, height) or `t` (board thickness) are the sizes of the
 wood; every other default follows from them, so a joint scales by giving
@@ -26,12 +26,13 @@ from joinery_core import Joint, Part, X, Y, Z, box, polygon, prism, soften
 JOINTS = {}
 
 
-def joint(kanji, english, kind, use, holds, free, source):
-    """Register a joint. `holds`: load cases the shape alone holds; the
+def joint(japanese, english, kind, use, holds, free, source):
+    """Register a joint. `japanese`: its name in Japanese, in Latin letters;
+    commands accept it too. `holds`: load cases the shape alone holds; the
     tests compare it with what the geometry says."""
     def register(f):
         name = f.__name__.replace("_", "-")
-        JOINTS[name] = dict(name=name, kanji=kanji, english=english,
+        JOINTS[name] = dict(name=name, japanese=japanese, english=english,
                             kind=kind, use=use, holds=set(holds.split(", ")),
                             free=free, source=source, build=f)
         return f
@@ -40,6 +41,25 @@ def joint(kanji, english, kind, use, holds, free, source):
 
 ALL = ("pull, push, up, down, side+, side-, bend down, bend up, bend side+, "
        "bend side-, twist+, twist-")
+
+
+def key(name):
+    """The joint's own name, from that or from the Japanese one."""
+    for n, j in JOINTS.items():
+        if name in (n, j["japanese"]):
+            return n
+    return name
+
+
+def label(name):
+    return name.replace("-", " ").capitalize()
+
+
+def title(name):
+    english = JOINTS[name]["english"]
+    if english == name.replace("-", " "):
+        return label(name)
+    return f"{label(name)}: {english}"
 
 
 def build(name, **given):
@@ -79,25 +99,25 @@ def _octagon(cx, cy, d):
 
 # ---------- splices: end to end ----------
 
-def _ari_plan(w, neck, head, length, r):
+def _dovetail_plan(w, neck, head, length, r):
     need(0 < neck < head < w, "need 0 < neck < head < w")
     return _tail([(0, -neck / 2), (length, -head / 2), (length, head / 2),
                   (0, neck / 2)], w, r)
 
 
-@joint("蟻継ぎ", "dovetail splice", "splice",
+@joint("ari-tsugi", "dovetail splice", "splice",
        "Two bars or plates end to end, dropped in from above. The simplest.",
        "pull, push, side+, side-, bend side+, bend side-, bend down, "
        "bend up, twist+, twist-",
        "Lifts out along z, both ways: only friction holds it there.",
        "denmoku-198")
-def ari_tsugi(w=30.0, h=20.0, neck=None, head=None, length=None, r=1.0,
-              stub=None):
+def dovetail_splice(w=30.0, h=20.0, neck=None, head=None, length=None, r=1.0,
+                    stub=None):
     neck = neck or 0.26 * w                                   # tuned
     head = head or 0.48 * w
     length = length or 0.22 * w
     stub = stub or w
-    plan = _ari_plan(w, neck, head, length, r)
+    plan = _dovetail_plan(w, neck, head, length, r)
     a = box(-stub, 0, -w / 2, w / 2, 0, h) + prism(plan, 0, h)
     b = box(0, stub + length, -w / 2, w / 2, 0, h) - a
     return Joint([Part("a", a, Z, end=-X), Part("b", b, Z, end=X)],
@@ -109,7 +129,7 @@ def ari_tsugi(w=30.0, h=20.0, neck=None, head=None, length=None, r=1.0,
                        ("length", (0, head / 2, h), (length, head / 2, h))])
 
 
-def _kama_plan(w, neck, head, tip, neck_l, head_l, r):
+def _gooseneck_plan(w, neck, head, tip, neck_l, head_l, r):
     need(0 < neck < tip <= head < w, "need 0 < neck < tip <= head < w")
     a, b = neck_l, neck_l + head_l
     return _tail([(0, -neck / 2), (a, -neck / 2), (a, -head / 2),
@@ -117,13 +137,13 @@ def _kama_plan(w, neck, head, tip, neck_l, head_l, r):
                   (0, neck / 2)], w, r)
 
 
-def _kama_dims(w, neck, head, tip, neck_l, head_l):
+def _gooseneck_dims(w, neck, head, tip, neck_l, head_l):
     return dict(neck=neck or 0.36 * w, head=head or 0.56 * w,  # tuned
                 tip=tip or 0.46 * w, neck_l=neck_l or 0.18 * w,
                 head_l=head_l or 0.22 * w)
 
 
-def _kama_labels(d, z):
+def _gooseneck_labels(d, z):
     a, b = d["neck_l"], d["neck_l"] + d["head_l"]
     return [("neck", (a / 2, -d["neck"] / 2, z), (a / 2, d["neck"] / 2, z)),
             ("head", (a, -d["head"] / 2, z), (a, d["head"] / 2, z)),
@@ -132,23 +152,23 @@ def _kama_labels(d, z):
             ("head_l", (a, d["head"] / 2, z), (b, d["head"] / 2, z))]
 
 
-@joint("鎌継ぎ", "gooseneck splice", "splice",
+@joint("kama-tsugi", "gooseneck splice", "splice",
        "Two bars end to end where the pull is the main load.",
        "pull, push, side+, side-, bend side+, bend side-, bend down, "
        "bend up, twist+, twist-",
        "Lifts out along z, both ways: only friction holds it there.",
        "bigsand; seike; diy-ie")
-def kama_tsugi(w=30.0, h=20.0, neck=None, head=None, tip=None, neck_l=None,
-               head_l=None, r=1.0, stub=None):
-    d = _kama_dims(w, neck, head, tip, neck_l, head_l)
+def gooseneck_splice(w=30.0, h=20.0, neck=None, head=None, tip=None,
+                     neck_l=None, head_l=None, r=1.0, stub=None):
+    d = _gooseneck_dims(w, neck, head, tip, neck_l, head_l)
     stub = stub or w
     n = d["neck_l"] + d["head_l"]
     a = box(-stub, 0, -w / 2, w / 2, 0, h) \
-        + prism(_kama_plan(w, r=r, **d), 0, h)
+        + prism(_gooseneck_plan(w, r=r, **d), 0, h)
     b = box(0, stub + n, -w / 2, w / 2, 0, h) - a
     return Joint([Part("a", a, Z, end=-X), Part("b", b, Z, end=X)],
                  "a", "b", X, Z, [(["b"], [(0, 0, h + 5)])], section=(w, h),
-                 dims=_kama_labels(d, h))
+                 dims=_gooseneck_labels(d, h))
 
 
 def _seated(plan, n, w, h, seat, stub, labels):
@@ -165,47 +185,48 @@ def _seated(plan, n, w, h, seat, stub, labels):
                       "so that the weight closes the joint")
 
 
-@joint("腰掛け蟻継ぎ", "seated dovetail splice", "splice",
+@joint("koshikake-ari-tsugi", "seated dovetail splice", "splice",
        "Bars end to end that also carry weight across the joint: b's seat "
        "holds a up.",
        "pull, push, up, side+, side-, bend side+, bend side-, bend down, "
        "bend up, twist+, twist-",
        "Lifts out along z one way.", "denmoku-198; diy-ie")
-def koshikake_ari_tsugi(w=30.0, h=20.0, neck=None, head=None, length=None,
-                        seat=None, r=1.0, stub=None):
+def seated_dovetail_splice(w=30.0, h=20.0, neck=None, head=None, length=None,
+                           seat=None, r=1.0, stub=None):
     neck = neck or 0.26 * w                                   # tuned
     head = head or 0.48 * w
     length = length or 0.22 * w
     seat = seat or h / 2
-    return _seated(_ari_plan(w, neck, head, length, r), length, w, h, seat,
+    return _seated(_dovetail_plan(w, neck, head, length, r), length, w, h,
+                   seat,
                    stub or w + seat,
                    [("neck", (0, -neck / 2, h), (0, neck / 2, h)),
                     ("head", (length, -head / 2, h), (length, head / 2, h)),
                     ("length", (0, head / 2, h), (length, head / 2, h))])
 
 
-@joint("腰掛け鎌継ぎ", "seated gooseneck splice", "splice",
+@joint("koshikake-kama-tsugi", "seated gooseneck splice", "splice",
        "As the gooseneck, and b's seat holds a up.",
        "pull, push, up, side+, side-, bend side+, bend side-, bend down, "
        "bend up, twist+, twist-",
        "Lifts out along z one way.", "diy-ie; bigsand")
-def koshikake_kama_tsugi(w=30.0, h=20.0, neck=None, head=None, tip=None,
-                         neck_l=None, head_l=None, seat=None, r=1.0,
-                         stub=None):
-    d = _kama_dims(w, neck, head, tip, neck_l, head_l)
+def seated_gooseneck_splice(w=30.0, h=20.0, neck=None, head=None, tip=None,
+                            neck_l=None, head_l=None, seat=None, r=1.0,
+                            stub=None):
+    d = _gooseneck_dims(w, neck, head, tip, neck_l, head_l)
     seat = seat or h / 2
-    return _seated(_kama_plan(w, r=r, **d), d["neck_l"] + d["head_l"], w, h,
-                   seat, stub or w + seat, _kama_labels(d, h))
+    return _seated(_gooseneck_plan(w, r=r, **d), d["neck_l"] + d["head_l"],
+                   w, h, seat, stub or w + seat, _gooseneck_labels(d, h))
 
 
-@joint("竿車知継ぎ", "tongue splice with draw keys", "splice",
+@joint("sao-shachi-tsugi", "tongue splice with draw keys", "splice",
        "Bars end to end that slide straight together and come apart again; "
        "two tapered keys pull the shoulders tight.",
        ALL, "Nothing while the keys stay; the keys come out along z.",
        "marusei; kyomachiya")
-def sao_shachi_tsugi(w=30.0, h=20.0, tongue=None, tongue_h=None, length=None,
-                     key=None, key_w=None, behind=None, taper=0.05,
-                     play=0.10, stub=None):
+def keyed_tongue_splice(w=30.0, h=20.0, tongue=None, tongue_h=None,
+                        length=None, key=None, key_w=None, behind=None,
+                        taper=0.05, play=0.10, stub=None):
     tongue = tongue or 0.54 * w                    # at the top; tuned
     tongue_h = tongue_h or 0.70 * h
     key = key or 0.32 * w                                     # along x
@@ -260,7 +281,7 @@ def _scarf(w, length, step, nose, gap, stub):
     """Plan of a tabled scarf: the member below the zigzag, x from -length/2
     to length/2. Turned half a turn about z it is the other member. `gap`:
     room for a key between the two steps. `nose`: the tongues at the ends,
-    in the lower half (kanawa) or the whole height (okkake)."""
+    in the lower half (keyed) or the whole height (pinned)."""
     e, c, g = step / 2, length / 2, gap / 2
     plan = polygon([(-c - stub, -w / 2), (c, -w / 2), (c, -e), (g, e),
                     (g, -e), (-g, -e), (-c, e), (-c, w / 2),
@@ -280,13 +301,13 @@ def _scarf_pair(w, h, length, step, nose, gap, lip, stub):
     return a, a.rotate((0, 0, 180))
 
 
-@joint("追掛け大栓継ぎ", "tabled scarf with pins", "splice",
+@joint("okkake-daisen-tsugi", "tabled scarf with pins", "splice",
        "The strong long splice for bars: dropped together from above, then "
        "two pins across.",
        ALL, "Nothing while the pins stay; without them it lifts out along z.",
        "denmoku-195; tenkaizulab-okkake; rinsan")
-def okkake_daisen_tsugi(w=30.0, h=30.0, length=None, step=None, nose=None,
-                        pin=None, stub=None):
+def pinned_scarf(w=30.0, h=30.0, length=None, step=None, nose=None, pin=None,
+                 stub=None):
     length = length or 2.5 * w
     step = step or 0.16 * w                                   # tuned
     nose = nose or 0.10 * w
@@ -314,13 +335,13 @@ def okkake_daisen_tsugi(w=30.0, h=30.0, length=None, step=None, nose=None,
                         (length / 4, -w / 2, h / 2 + pin / 2))])
 
 
-@joint("金輪継ぎ", "tabled scarf with a centre key", "splice",
+@joint("kanawa-tsugi", "tabled scarf with a centre key", "splice",
        "Two equal halves that one key locks in every direction, and that "
        "come apart when it is pushed out.",
        ALL, "Nothing while the key stays; the key comes out along z.",
        "tenkaizulab-kanawa; denmoku-194; kirakunat")
-def kanawa_tsugi(w=30.0, h=30.0, length=None, step=None, nose=None, key=None,
-                 stub=None):
+def keyed_scarf(w=30.0, h=30.0, length=None, step=None, nose=None, key=None,
+                stub=None):
     length = length or 3.0 * w
     step = step or 0.16 * w                                   # tuned
     key = key or 0.26 * w
@@ -345,15 +366,15 @@ def kanawa_tsugi(w=30.0, h=30.0, length=None, step=None, nose=None, key=None,
                         (length / 2 + nose, -w / 4, h / 2))])
 
 
-@joint("千切り継ぎ", "butterfly key", "splice",
+@joint("chigiri", "butterfly key", "splice",
        "Two boards edge to edge or end to end, held by a loose key from "
        "above; also closes a crack.",
        "pull, push, up, side+, side-, bend side+, bend side-, bend down, "
        "bend up, twist+, twist-",
        "The key lifts out along z; the boards can shift up and down.",
        "sf-terra; kagu-diy")
-def chigiri(w=40.0, h=10.0, neck=None, head=None, length=None, depth=None,
-            r=0.8, stub=None):
+def butterfly_key(w=40.0, h=10.0, neck=None, head=None, length=None,
+                  depth=None, r=0.8, stub=None):
     neck = neck or 0.42 * w                                   # tuned
     head = head or 0.72 * w
     length = length or 0.90 * w
@@ -377,15 +398,15 @@ def chigiri(w=40.0, h=10.0, neck=None, head=None, length=None, depth=None,
 
 # ---------- tees and crosses ----------
 
-@joint("吸付き桟", "sliding dovetail batten", "tee",
+@joint("suitsuki-zan", "sliding dovetail batten", "tee",
        "A rib or foot across a board that keeps it flat, or a shelf in an "
        "upright. a: the board, lying in x-y; b: the batten, along y.",
        "pull, push, side+, side-, bend down, bend up, bend side+, "
        "bend side-, twist+, twist-, down",
        "Slides out along y, one way because of the taper.",
        "haburikobo-21; kagusi")
-def suitsuki_zan(w=60.0, t=10.0, batten=14.0, batten_h=12.0, depth=None,
-                 neck=None, flare=None, taper=0.01, stub=None):
+def sliding_dovetail(w=60.0, t=10.0, batten=14.0, batten_h=12.0, depth=None,
+                     neck=None, flare=None, taper=0.01, stub=None):
     depth = depth or 0.45 * t
     neck = neck or 0.6 * batten
     flare = flare or 0.4 * depth                              # per side
@@ -413,14 +434,14 @@ def suitsuki_zan(w=60.0, t=10.0, batten=14.0, batten_h=12.0, depth=None,
                  note="slide b in from the wide end; the taper stops it")
 
 
-@joint("大入れ蟻掛け", "housed dovetail tee", "tee",
+@joint("oire-ari-kake", "housed dovetail tee", "tee",
        "A cross bar dropped into the side of a rail, level with it. a: the "
        "rail, along y; b: the cross bar, on +x.",
        "pull, push, down, side+, side-, bend side+, bend side-, bend down, "
        "bend up, twist+, twist-",
        "Lifts out along z, upwards only.", "jsa-25-661; takumi")
-def oire_ari_kake(w=30.0, h=30.0, rail=None, neck=None, head=None,
-                  length=None, housing=None, floor=None, r=1.0, stub=None):
+def housed_dovetail(w=30.0, h=30.0, rail=None, neck=None, head=None,
+                    length=None, housing=None, floor=None, r=1.0, stub=None):
     rail = rail or w
     neck = neck or 0.36 * w                                   # tuned
     head = head or 0.72 * w
@@ -444,13 +465,13 @@ def oire_ari_kake(w=30.0, h=30.0, rail=None, neck=None, head=None,
                        ("floor", (0, -w / 2, 0), (0, -w / 2, floor))])
 
 
-@joint("下げ鎌", "half-dovetail through rail with a wedge", "tee",
+@joint("sage-kama", "half-dovetail through rail with a wedge", "tee",
        "A rail through a post that a wedge locks in every direction and "
        "that comes apart again. a: the post, along z; b: the rail, on +x.",
        ALL, "Nothing while the wedge stays; it comes out along -x.",
        "shimoyama; green-arch")
-def sage_kama(w=30.0, d=30.0, h=30.0, rail=None, tenon=None, drop=None,
-              taper=0.06, stub=None):
+def wedged_tenon(w=30.0, d=30.0, h=30.0, rail=None, tenon=None, drop=None,
+                 taper=0.06, stub=None):
     """w, d: the post along y and x. h, rail: the rail's height and
     thickness; the whole thickness goes through the post."""
     rail = rail or 0.4 * w
@@ -485,12 +506,12 @@ def sage_kama(w=30.0, d=30.0, h=30.0, rail=None, tenon=None, drop=None,
                       "wedge from the far side, thin end first")
 
 
-@joint("込み栓", "pinned tenon", "tee",
+@joint("komisen-hozo", "pinned tenon", "tee",
        "A rail in a post, held by a pin across. a: the post, along z; b: "
        "the rail, on +x.",
        ALL, "Nothing while the pin stays; it comes out along y.",
        "kyomachiya; denmoku-195")
-def komisen_hozo(w=30.0, d=30.0, h=30.0, rail=None, tenon=None, pin=None,
+def pinned_tenon(w=30.0, d=30.0, h=30.0, rail=None, tenon=None, pin=None,
                  depth=None, stub=None):
     rail = rail or 0.4 * w
     tenon = tenon or 0.7 * h                                 # tuned
@@ -515,12 +536,12 @@ def komisen_hozo(w=30.0, d=30.0, h=30.0, rail=None, tenon=None, pin=None,
                         (c - 0.4 * depth, rail, tenon / 2 + pin / 2))])
 
 
-@joint("相欠き", "cross lap", "cross",
+@joint("ai-gaki", "cross lap", "cross",
        "Two bars crossing in one plane. a: along x; b: along y.",
        "pull, push, down, side+, side-, bend side+, bend side-, bend up, "
        "bend down, twist+, twist-",
        "Lifts out along z, upwards only.", "sf-terra; tenkaizulab-list")
-def ai_gaki(w=20.0, h=20.0, stub=None):
+def cross_lap(w=20.0, h=20.0, stub=None):
     stub = stub or 1.2 * w
     c = w / 2
     a = box(-c - stub, c + stub, -c, c, 0, h) \
@@ -531,13 +552,13 @@ def ai_gaki(w=20.0, h=20.0, stub=None):
                  dims=[("half", (-c, -c, 0), (-c, -c, h / 2))])
 
 
-@joint("三つ組手", "three-way lattice lap", "lattice",
+@joint("mitsu-kude", "three-way lattice lap", "lattice",
        "Three strips crossing at 60 degrees in one plane: the node of "
-       "kumiko lattices. a: 0, b: 60, c: 120 degrees.",
+       "lattices. a: 0, b: 60, c: 120 degrees.",
        "pull, push, down, side+, side-, bend side+, bend side-, bend up, "
        "bend down, twist+, twist-",
        "c lifts out along z, then b.", "ibaraki-14; moritatategu")
-def mitsu_kude(w=4.0, h=12.0, stub=None):
+def lattice_lap(w=4.0, h=12.0, stub=None):
     stub = stub or 5 * w
 
     def strip(deg, z0, z1, over=0):
@@ -567,12 +588,12 @@ def _fingers(h, n):
     return list(zip(edges[:-1], edges[1:]))
 
 
-@joint("石畳組み接ぎ", "box joint", "corner",
-       "The corner of a box or drawer with many straight fingers. With 3 "
-       "fingers it is 三枚組み (sanmai-gumi), with 5 五枚組み.",
+@joint("ishidatami-gumi", "box joint", "corner",
+       "The corner of a box or drawer with many straight fingers. "
+       "`n` sets how many.",
        "push, up, down, side-, bend down, bend up, twist+, twist-",
        "Slides apart along x or y.", "asahi-net; fuchukagu")
-def ishidatami_gumi(t=8.0, h=60.0, n=None, stub=None):
+def box_joint(t=8.0, h=60.0, n=None, stub=None):
     n = n or 2 * max(1, round(h / t / 2)) + 1
     need(n % 2, "n must be odd")
     stub = stub or 3 * t
@@ -605,13 +626,13 @@ def _dovetails(h, n, slope, length, edge, axis_lo, axis_hi):
     return out, pitch, root
 
 
-@joint("蟻組み接ぎ", "through dovetail", "corner",
+@joint("ari-gumi", "through dovetail", "corner",
        "The strong corner of a box or drawer. a has the tails: it is the "
        "side that gets pulled.",
        "pull, push, up, down, side+, bend down, bend up, bend side+, "
        "bend side-, twist+, twist-",
        "Slides apart one way, along y.", "haburikobo-33; kagusi")
-def ari_gumi(t=8.0, h=60.0, n=None, slope=0.25, edge=None, stub=None):
+def through_dovetail(t=8.0, h=60.0, n=None, slope=0.25, edge=None, stub=None):
     # a wide pin at each edge: a narrow one splits off first
     edge = 0.35 * t if edge is None else edge
     n = n or max(1, round((h - 2 * edge) / (2.2 * t)))
@@ -626,13 +647,13 @@ def ari_gumi(t=8.0, h=60.0, n=None, slope=0.25, edge=None, stub=None):
                        ("t", (-stub, 0, h), (-stub, t, h))])
 
 
-@joint("留形隠し蟻組み接ぎ", "hidden mitred dovetail", "corner",
+@joint("kakushi-ari", "hidden mitred dovetail", "corner",
        "A box corner that shows only the mitre line. a has the tails.",
        "pull, push, up, down, side+, bend down, bend up, bend side+, "
        "bend side-, twist+, twist-",
        "Slides apart one way, along y.", "haburikobo-8; jaanus-3434")
-def kakushi_ari(t=8.0, h=60.0, n=None, slope=0.25, skin=None, edge=None,
-                stub=None):
+def hidden_dovetail(t=8.0, h=60.0, n=None, slope=0.25, skin=None, edge=None,
+                    stub=None):
     skin = skin or max(1.6, 0.22 * t)
     edge = edge or max(3.0, 0.4 * t)
     k = t - skin
@@ -651,14 +672,14 @@ def kakushi_ari(t=8.0, h=60.0, n=None, slope=0.25, skin=None, edge=None,
                        ("t", (-stub, 0, 0), (-stub, t, 0))])
 
 
-@joint("留形相欠き接ぎ", "mitred half lap with a pin", "corner",
+@joint("tome-aikaki", "mitred half lap with a pin", "corner",
        "The corner of a frame: a mitre on the face, a lap behind, a pin "
        "through both. a along -x, b along -y, face up.",
        "pull, push, side+, side-, bend side+, bend side-, twist+, twist-, "
        "bend down, bend up, down",
        "Lifts apart along z when the pin is out; the pin comes out along z.",
        "sf-terra; ichimura")
-def tome_aikaki(w=30.0, h=12.0, pin=None, pins=2, stub=None):
+def mitred_lap(w=30.0, h=12.0, pin=None, pins=2, stub=None):
     pin = pin or 0.22 * w                                    # tuned
     stub = stub or 1.5 * w
     m = h / 2
@@ -678,7 +699,7 @@ def tome_aikaki(w=30.0, h=12.0, pin=None, pins=2, stub=None):
                        ("half", (-stub, 0, 0), (-stub, 0, m))])
 
 
-@joint("三方留め", "three-way mitre", "corner",
+@joint("sanpo-dome", "three-way mitre", "corner",
        "The corner of a cabinet or table frame: three bars, a mitre on every "
        "face, the tenon of the leg hidden inside. a: the leg, along -z; b: "
        "along -x; c: along -y.",
@@ -686,7 +707,7 @@ def tome_aikaki(w=30.0, h=12.0, pin=None, pins=2, stub=None):
        "bend up, twist+, twist-",
        "Lifts off the leg, b and c together or one after the other.",
        "koubou-yuh; diy-ie-18")
-def sanpo_dome(w=30.0, skin=None, tenon=None, stub=None):
+def three_way_mitre(w=30.0, skin=None, tenon=None, stub=None):
     skin = skin or max(2.0, 0.14 * w)
     stub = stub or 1.2 * w
     k = w - skin

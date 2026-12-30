@@ -11,7 +11,7 @@ A model that hangs in the air as it lies is refused; `--supports` accepts it. Ke
 Copy [../examples/box.py](../examples/box.py). The steps:
 
 1. Draw the bars as `Part(name, solid, up, end=...)` in their place. They overlap where a joint comes. `up` is the side that looks up on the plate, `end` the direction towards the rest of the bar.
-2. Build each joint with the size of the bars: `build("ari-gumi", t=6, h=40)`.
+2. Build each joint with the size of the bars: `build("through-dovetail", t=6, h=40)`.
 3. Say where it goes: `place(origin, x=, y=, z=)` gives the joint's origin and the directions of its axes in the design. A mirrored set is allowed: that is the opposite corner. Read the joint's axes from its drawing.
 4. `compose(...)` cuts them in. `apart` is the way the design comes apart, first step first: a list of `(names, [moves])`. Keys are called after the number of their joint: `pin1_2` is `pin1` of the second one.
    Two things to know:

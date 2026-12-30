@@ -327,10 +327,10 @@ def blueprint(joint, solids, title, lines=()):
 
 
 def overview(items, columns=4, cell=240):
-    """All joints taken apart on one sheet. items: [(name, kanji, joint)]."""
+    """All joints taken apart on one sheet. items: [(label, joint)]."""
     sh = Sheet()
     iso = view(ISO)
-    for i, (name, kanji, joint) in enumerate(items):
+    for i, (label, joint) in enumerate(items):
         x, y = (i % columns) * cell, (i // columns) * (cell + 26)
         apart = exploded(joint, {p.name: p.solid for p in joint.parts})
         lo, hi = bounds(apart, iso)
@@ -339,7 +339,7 @@ def overview(items, columns=4, cell=240):
         draw(sh, apart, iso, np.array([x + cell / 2 - mid[0] * k,
                                        y + cell / 2 + mid[1] * k]), k,
              colours(joint))
-        sh.text(x + cell / 2, y + cell + 8, f"{kanji}  {name}", 12, "middle")
+        sh.text(x + cell / 2, y + cell + 8, label, 12, "middle")
     sh.w = columns * cell
     sh.h = -(-len(items) // columns) * (cell + 26)
     return sh.svg()

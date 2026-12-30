@@ -56,15 +56,30 @@ def test_the_skill_has_the_drawing_and_the_page_of_today(name):
     order = "; ".join(draw.order(joint))
     j = cat.JOINTS[name]
     page = (SKILL / "references" / "catalog.md").read_text() \
-        .split(f"## {name} ")[1].split("\n## ")[0]
+        .split(f"## {name}\n")[1].split("\n## ")[0]
     _, params = sashimono.used(name, {})
-    for text in (j["kanji"], j["use"], j["free"], order, *(
+    for text in (j["japanese"], j["use"], j["free"], order, *(
             f"`{k}={v:.4g}`" for k, v in params.items())):
         assert text in page, f"run `sashimono docs`: {text}"
     svg = (SKILL / "blueprints" / f"{name}.svg").read_text()
     for label, p, q, *_ in joint.dims:
         size = np.linalg.norm(np.subtract(q, p))
         assert f">{label} {size:.4g}<" in svg, "run `sashimono docs`"
+
+
+def test_everything_can_be_read_without_japanese(capsys):
+    texts = [f.read_text() for f in SKILL.rglob("*")
+             if f.suffix in (".md", ".svg", ".py")]
+    texts += [run(capsys, "list")[1]]
+    texts += [run(capsys, "show", n)[1] for n in NAMES]
+    assert all(ord(ch) < 0x2E80 for t in texts for ch in t)
+
+
+def test_the_japanese_name_works_too(capsys):
+    assert len({j["japanese"] for j in cat.JOINTS.values()}) == len(NAMES)
+    for name in NAMES:
+        old = cat.JOINTS[name]["japanese"]
+        assert run(capsys, "show", old) == run(capsys, "show", name)
 
 
 def test_every_source_is_explained():
@@ -75,32 +90,32 @@ def test_every_source_is_explained():
 
 
 def test_a_joint_too_small_for_its_play_is_refused(capsys):
-    for words in (["ari-tsugi", "w=10", "h=5"],
-                  ["ari-tsugi", "w=12", "h=5", "--play", "0.2"],
-                  ["kama-tsugi", "w=6", "h=5"],
-                  ["chigiri", "w=5", "h=5", "--play", "0.2"]):
+    for words in (["dovetail-splice", "w=10", "h=5"],
+                  ["dovetail-splice", "w=12", "h=5", "--play", "0.2"],
+                  ["gooseneck-splice", "w=6", "h=5"],
+                  ["butterfly-key", "w=5", "h=5", "--play", "0.2"]):
         code, out = run(capsys, "make", *words)
         assert code == 1 and "slip past" in out, (words, out)
-    code, out = run(capsys, "strength", "ari-tsugi", "w=10", "h=5", "--pull",
+    code, out = run(capsys, "strength", "dovetail-splice", "w=10", "h=5", "--pull",
                     "4")
     assert code == 1 and "slip past" in out
 
 
 @pytest.mark.parametrize("words", [
-    ["suitsuki-zan", "w=200"], ["okkake-daisen-tsugi", "length=200"],
-    ["okkake-daisen-tsugi", "length=160"]])
+    ["sliding-dovetail", "w=200"], ["pinned-scarf", "length=200"],
+    ["pinned-scarf", "length=160"]])
 def test_a_long_joint_is_sound(words, capsys):
     code, out = run(capsys, "make", *words)
     assert code == 0, out
 
 
 def test_a_thin_plate_may_twist_out_but_holds_its_pull(capsys):
-    code, out = run(capsys, "make", "ari-tsugi", "w=60", "h=5")
+    code, out = run(capsys, "make", "dovetail-splice", "w=60", "h=5")
     assert code == 0 and "lets it turn: twist+, twist-" in out
-    code, out = run(capsys, "strength", "ari-tsugi", "w=60", "h=5",
+    code, out = run(capsys, "strength", "dovetail-splice", "w=60", "h=5",
                     "--pull", "50")
     assert code == 0, out
-    code, out = run(capsys, "strength", "ari-tsugi", "w=60", "h=5",
+    code, out = run(capsys, "strength", "dovetail-splice", "w=60", "h=5",
                     "--pull", "50", "--twist", "0.01")
     assert code == 1 and "does not hold" in out
 
@@ -129,7 +144,7 @@ def test_overlap_is_found():
 
 
 def test_a_way_out_through_material_is_found():
-    joint = cat.build("ari-tsugi")
+    joint = cat.build("dovetail-splice")
     joint.apart = [(["b"], [(60, 0, 0)])]
     assert any("does not go together: b hits a" in t
                for t in failures(verdict(joint)))
@@ -143,8 +158,8 @@ def test_a_part_in_the_air_and_a_thin_wall_are_found():
     assert c.printing(fin, c.Z)["lost"] > 0
 
 
-@pytest.mark.parametrize("name", ["ari-tsugi", "sao-shachi-tsugi",
-                                  "suitsuki-zan", "kakushi-ari"])
+@pytest.mark.parametrize("name", ["dovetail-splice", "keyed-tongue-splice",
+                                  "sliding-dovetail", "hidden-dovetail"])
 @pytest.mark.parametrize("play", [0.05, 0.25])
 def test_the_play_is_the_play_asked_for(name, play):
     joint = cat.build(name)
@@ -182,7 +197,7 @@ def test_a_tongue_breaks_where_a_hand_calculation_says(neck, head, lug):
 
 
 def test_force_grows_with_the_square_and_moment_with_the_cube():
-    small, large = (st.Strength(cat.build("ari-tsugi", w=w, h=h, r=r), 0,
+    small, large = (st.Strength(cat.build("dovetail-splice", w=w, h=h, r=r), 0,
                                 0, cell=cell).table("pla")
                     for w, h, r, cell in ((15, 10, 0.5, 0.25),
                                           (30, 20, 1, 0.5)))
@@ -193,7 +208,7 @@ def test_force_grows_with_the_square_and_moment_with_the_cube():
 
 
 def test_the_pressures_balance_the_load():
-    joint = cat.build("okkake-daisen-tsugi")
+    joint = cat.build("pinned-scarf")
     s = st.Strength(joint, cell=1.5)
     F, M = np.array([30.0, -20.0, -50.0]), np.array([200.0, 900.0, -400.0])
     f, _ = s.bed.solve(F, M)
@@ -217,7 +232,7 @@ def test_layers_across_the_neck_are_weaker():
 
 
 def test_an_arm_makes_a_weight_heavier():
-    s = st.Strength(cat.build("oire-ari-kake"), cell=1.0)
+    s = st.Strength(cat.build("housed-dovetail"), cell=1.0)
     near, far = (s.under(-c.Z * 10, 0 * c.X, "pla", s.bed.o + c.X * x)["use"]
                  for x in (0, 200))
     assert far > 3 * near
@@ -232,7 +247,7 @@ def run(capsys, *words):
 
 
 def test_make_writes_every_file(tmp_path, capsys):
-    code, out = run(capsys, "make", "sage-kama", "--out", str(tmp_path),
+    code, out = run(capsys, "make", "wedged-tenon", "--out", str(tmp_path),
                     "--name", "leg")
     assert code == 0, out
     assert {p.name for p in tmp_path.iterdir()} == {
@@ -244,77 +259,77 @@ def test_make_writes_every_file(tmp_path, capsys):
     report = json.loads((tmp_path / "leg.json").read_text())
     assert "not measured" in report["basis"]
     part = sashimono.read_model(tmp_path / "leg_b.stl")
-    want = c.fitted(cat.build("sage-kama"))["b"]
+    want = c.fitted(cat.build("wedged-tenon"))["b"]
     assert part.volume() == pytest.approx(want.volume(), rel=1e-4)
     assert part.bounding_box()[2] == pytest.approx(0, abs=1e-6)
-    code, out = run(capsys, "make", "sage-kama", "--out", str(tmp_path),
+    code, out = run(capsys, "make", "wedged-tenon", "--out", str(tmp_path),
                     "--name", "leg")
     assert code == 2 and "already has" in out
 
 
 def test_a_bad_joint_is_not_written(tmp_path, capsys):
     out_dir = tmp_path / "new"
-    code, out = run(capsys, "make", "sage-kama", "w=120", "d=120", "h=120",
+    code, out = run(capsys, "make", "wedged-tenon", "w=120", "d=120", "h=120",
                     "--out", str(out_dir))
     assert code == 1 and "a bridge of" in out and not out_dir.exists()
-    code, out = run(capsys, "make", "ari-tsugi", "neck=40")
+    code, out = run(capsys, "make", "dovetail-splice", "neck=40")
     assert code == 1 and "neck < head" in out
 
 
 @pytest.mark.parametrize("words, says", [
     (["make", "nope"], "no joint 'nope'"),
-    (["make", "ari-tsugi", "wide=3"], "has no wide"),
-    (["make", "ari-tsugi", "w=ten"], "not size=number"),
-    (["table", "ari-tsugi", "--loads", "fall"], "loads are"),
-    (["strength", "ari-tsugi", "--force", "1,2"], "not x,y,z")])
+    (["make", "dovetail-splice", "wide=3"], "has no wide"),
+    (["make", "dovetail-splice", "w=ten"], "not size=number"),
+    (["table", "dovetail-splice", "--loads", "fall"], "loads are"),
+    (["strength", "dovetail-splice", "--force", "1,2"], "not x,y,z")])
 def test_wrong_use_says_why(words, says, capsys):
     code, out = run(capsys, *words)
     assert code == 2 and says in out
 
 
 def test_strength_says_yes_no_and_open(capsys):
-    code, out = run(capsys, "strength", "oire-ari-kake", "--weight", "1",
+    code, out = run(capsys, "strength", "housed-dovetail", "--weight", "1",
                     "--arm", "100")
     assert code == 0 and out.count("  ok") == 2 and "Calculated" in out
-    code, out = run(capsys, "strength", "oire-ari-kake", "--weight", "30",
+    code, out = run(capsys, "strength", "housed-dovetail", "--weight", "30",
                     "--arm", "200")
     assert code == 1 and "enough with w=" in out
-    # ari-tsugi is open upwards: no part of a load may go there
+    # dovetail-splice is open upwards: no part of a load may go there
     for load in (["--weight", "1"], ["--weight", "0.03", "--arm", "1200"],
                  ["--pull", "100", "--weight", "0.15"],
                  ["--force", "-1,0,-0.5"]):
-        code, out = run(capsys, "strength", "ari-tsugi", *load)
+        code, out = run(capsys, "strength", "dovetail-splice", *load)
         assert code == 1 and "does not hold" in out, load
 
 
 def test_a_proposed_size_can_be_made(capsys):
-    code, out = run(capsys, "strength", "sage-kama", "--weight", "10",
+    code, out = run(capsys, "strength", "wedged-tenon", "--weight", "10",
                     "--arm", "300", "--plastic", "pla")
     assert code == 1 and "no larger size" in out     # its bridge gets long
-    code, out = run(capsys, "strength", "komisen-hozo", "--weight", "5",
+    code, out = run(capsys, "strength", "pinned-tenon", "--weight", "5",
                     "--arm", "250", "--plastic", "pla")
     new = out.split("enough with ")[1].split("\n")[0].split()
-    code, out = run(capsys, "strength", "komisen-hozo", *new, "--weight",
+    code, out = run(capsys, "strength", "pinned-tenon", *new, "--weight",
                     "5", "--arm", "250", "--plastic", "pla")
     assert code == 0, out
 
 
 def test_the_size_it_proposes_is_enough(capsys):
-    joint = cat.build("oire-ari-kake", r=0.5)
+    joint = cat.build("housed-dovetail", r=0.5)
     s = st.Strength(joint, 0, 0)
     F, arm = -c.Z * 300, c.X * 200
     k = sashimono.scale_for(s, F, 0 * F, arm, "pla", 1 / 6)
-    big = st.Strength(cat.build("oire-ari-kake", w=30 * k, h=30 * k,
+    big = st.Strength(cat.build("housed-dovetail", w=30 * k, h=30 * k,
                                 r=0.5 * k), 0, 0)
     assert big.under(F, 0 * F, "pla", big.bed.o + arm)["use"] \
         == pytest.approx(1 / 6, rel=0.05)
 
 
 def test_coupon_marks_the_sets(tmp_path, capsys):
-    code, out = run(capsys, "coupon", "ari-tsugi", "w=16", "h=8", "--plays",
+    code, out = run(capsys, "coupon", "dovetail-splice", "w=16", "h=8", "--plays",
                     "0.1,0.2,0.05", "--out", str(tmp_path))
     assert code == 0 and out.count("left out") == 1, out
-    j = cat.build("ari-tsugi", w=16, h=8)
+    j = cat.build("dovetail-splice", w=16, h=8)
     b = j["b"]
     plain = c.on_plate(b.solid, b.up).volume()
     hole = plain - sashimono.marked(b.solid, b.up, b.end, 1).volume()
@@ -334,8 +349,8 @@ def test_a_cut_loses_no_part_of_the_model(name):
     assert 0.98 * model.volume() < left < 1.01 * model.volume()
 
 
-@pytest.mark.parametrize("name", ["kama-tsugi", "kanawa-tsugi",
-                                  "koshikake-ari-tsugi"])
+@pytest.mark.parametrize("name", ["gooseneck-splice", "keyed-scarf",
+                                  "seated-dovetail-splice"])
 def test_total_is_the_length_of_the_bar(name, tmp_path, capsys):
     code, out = run(capsys, "make", name, "w=20", "h=12", "--total", "200",
                     "--out", str(tmp_path))
@@ -346,19 +361,19 @@ def test_total_is_the_length_of_the_bar(name, tmp_path, capsys):
 
 
 def test_keys_with_a_taper_follow_the_play(capsys):
-    _, one = run(capsys, "make", "sao-shachi-tsugi", "--play", "0.2")
-    j = cat.build("sao-shachi-tsugi", **sashimono.with_play(
-        "sao-shachi-tsugi", {}, 0.2))
+    _, one = run(capsys, "make", "keyed-tongue-splice", "--play", "0.2")
+    j = cat.build("keyed-tongue-splice", **sashimono.with_play(
+        "keyed-tongue-splice", {}, 0.2))
     assert j.proud["key1"] == pytest.approx(2 * 0.2 / 0.05)
 
 
 def test_a_cut_keeps_what_is_wider_beyond_the_joint():
     model = c.box(-100, 100, 0, 30, 0, 12) + c.box(-100, -70, -30, 60, 0, 12) \
         + c.box(70, 100, 0, 30, 0, 40)
-    joint, _ = sashimono.cut(model, "ari-tsugi", {}, c.X, c.Z, 0)
+    joint, _ = sashimono.cut(model, "dovetail-splice", {}, c.X, c.Z, 0)
     assert sum(p.solid.volume() for p in joint.parts) \
         == pytest.approx(model.volume(), rel=1e-4)
-    for name in ("ari-tsugi", "kanawa-tsugi", "okkake-daisen-tsugi"):
+    for name in ("dovetail-splice", "keyed-scarf", "pinned-scarf"):
         joint, _ = sashimono.cut(model, name, {}, c.X, c.Z, 0)
         # a high end of a does not stop b from lifting out
         assert c.walk(joint, c.fitted(joint)) == [], name
@@ -367,7 +382,7 @@ def test_a_cut_keeps_what_is_wider_beyond_the_joint():
 def test_cut_keeps_the_model(tmp_path, capsys):
     bar = c.box(5, 35, -100, 100, 3, 15) - c.box(15, 25, -80, -60, 0, 20)
     sashimono.write_stl(tmp_path / "bar.stl", [bar])
-    code, out = run(capsys, "cut", str(tmp_path / "bar.stl"), "kama-tsugi",
+    code, out = run(capsys, "cut", str(tmp_path / "bar.stl"), "gooseneck-splice",
                     "--axis", "y", "--up", "z", "--at", "20", "--out",
                     str(tmp_path / "o"), "--play", "0.1")
     assert code == 0, out
@@ -382,7 +397,7 @@ def test_cut_keeps_the_model(tmp_path, capsys):
 def test_cut_refuses_a_bad_place(tmp_path, capsys, at, says):
     bar = c.box(0, 30, -100, 100, 0, 12) + c.box(-10, 40, 42, 60, 0, 12)
     sashimono.write_stl(tmp_path / "bar.stl", [bar])
-    code, out = run(capsys, "cut", str(tmp_path / "bar.stl"), "ari-tsugi",
+    code, out = run(capsys, "cut", str(tmp_path / "bar.stl"), "dovetail-splice",
                     "--axis", "y", "--up", "z", "--at", at)
     assert code in (1, 2) and says in out
 
@@ -400,7 +415,7 @@ def test_the_example_box():
 
 
 def test_compose_refuses_a_part_on_another_side():
-    corner = cat.build("ari-gumi", t=6, h=40)
+    corner = cat.build("through-dovetail", t=6, h=40)
     bars = [c.Part("a", c.box(-60, 6, 0, 6, 0, 40), c.Z, end=-c.X),
             c.Part("b", c.box(0, 6, -60, 6, 0, 40), -c.X, end=-c.Y)]
     with pytest.raises(ValueError, match="prints with"):
@@ -440,20 +455,20 @@ def test_a_solid_that_is_not_closed_is_refused(tmp_path):
 
 
 def test_a_bar_between_two_joints(capsys):
-    code, out = run(capsys, "strength", "komisen-hozo", "--weight", "4",
+    code, out = run(capsys, "strength", "pinned-tenon", "--weight", "4",
                     "--between", "120", "--plastic", "petg")
     assert code == 0 and "ok" in out, out
     # a long bar gives way in its own middle: F L / 4 on the full section
-    _, out = run(capsys, "strength", "komisen-hozo", "--force=0,0,-100",
+    _, out = run(capsys, "strength", "pinned-tenon", "--force=0,0,-100",
                  "--between", "4000", "--plastic", "petg")
     assert "First: " in out
     times = float(out.split("breaks at ")[1].split(" times")[0])
     hand = 50 * 12 * 30 ** 2 / 6 / (100 * 4000 / 4)
     assert times <= round(hand, 1) + 0.05
-    code, out = run(capsys, "strength", "komisen-hozo", "--pull", "5",
+    code, out = run(capsys, "strength", "pinned-tenon", "--pull", "5",
                     "--between", "100")
     assert code == 2 and "across the bar" in out
-    code, out = run(capsys, "strength", "chigiri", "--force", "0,0,20",
+    code, out = run(capsys, "strength", "butterfly-key", "--force", "0,0,20",
                     "--between", "60")
     assert code == 1 and "must not slide out" in out
 
@@ -468,7 +483,7 @@ def test_shear_across_the_layers_also_splits_them():
 
 
 def test_a_part_higher_than_the_printer_is_refused(capsys):
-    code, out = run(capsys, "make", "sanpo-dome", "stub=300")
+    code, out = run(capsys, "make", "three-way-mitre", "stub=300")
     assert code == 1 and "is the limit" in out
 
 

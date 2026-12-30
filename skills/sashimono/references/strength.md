@@ -12,7 +12,7 @@
 
 ## Axes and loads
 
-Splices: `a` on the -x side and `b` on the +x side, width `w` along y, height `h` along z. The other joints: see the drawing. One part is held (`a`, except in `ari-gumi` and `kakushi-ari`, where it is `b`), the other is loaded.
+Splices: `a` on the -x side and `b` on the +x side, width `w` along y, height `h` along z. The other joints: see the drawing. One part is held (`a`, except in `through-dovetail` and `hidden-dovetail`, where it is `b`), the other is loaded.
 
 | Name | Load on the loaded part |
 | --- | --- |
@@ -61,8 +61,8 @@ Bending in a cut is held against the lower tensile value, not the bending one. B
 
 | Joint | Tool | Elastic model without friction | With friction 0.2 |
 | --- | --- | --- | --- |
-| `ari-tsugi`, neck 10.8, head 19.2, length 10.8 | 587 N | 1134 N | 1555 N |
-| `kama-tsugi`, neck 9.6, head 18.6, tip 16.2, necks 8.4 and 9.6 | 1705 N | 2244 N | 2337 N |
+| `dovetail-splice`, neck 10.8, head 19.2, length 10.8 | 587 N | 1134 N | 1555 N |
+| `gooseneck-splice`, neck 9.6, head 18.6, tip 16.2, necks 8.4 and 9.6 | 1705 N | 2244 N | 2337 N |
 
   The tool is on the safe side by 1.3 to 1.9 times. The stress peak at the inner corners alone, if the plastic did not yield, would allow 293 and 718 N; a third of the tool's value (196 and 568 N) stays below that.
 - **By print**: none yet.
